@@ -581,10 +581,12 @@ impl Desktop {
         const MENU_H: f32 = 520.0;
         // Скольким над панелью задач — как в Windows, меню почти касается её.
         const GAP: f32 = 6.0;
-        // Геометрия плиток: 4 колонки, три ряда резервируются всегда.
+        // Геометрия плиток: 4 колонки. Плиток 13 окон + браузер = 14 — они
+        // влезают в 4 ряда, пятый резервируется всегда как запас (и как высота
+        // списка «Все приложения» ниже — он считается от GRID_ROWS).
         const TILE_H: f32 = 74.0;
         const TILE_GAP: f32 = 8.0;
-        const GRID_ROWS: usize = 3;
+        const GRID_ROWS: usize = 5;
         // Ячейка «Рекомендуется» и её сетка 2×2 — тоже всегда четыре.
         const CELL_H: f32 = 26.0;
         const REC_ROWS: usize = 2;
@@ -778,8 +780,8 @@ impl Desktop {
                                 });
                             }
                             // Пустые ряды: без них высота меню падала бы при
-                            // вводе в поиске (два совпавших = один ряд вместо трёх),
-                            // и панель прыгала бы вверх-вниз.
+                            // вводе в поиске (два совпавших = один ряд вместо
+                            // пяти), и панель прыгалась бы вверх-вниз.
                             let rest = GRID_ROWS.saturating_sub(used);
                             if rest > 0 {
                                 ui.add_space(rest as f32 * (TILE_H + TILE_GAP));
@@ -1212,6 +1214,12 @@ fn default_icons() -> Vec<DesktopIcon> {
             label: WindowId::Explorer.label(),
             hint: "Файловый проводник по всем дискам",
             action: IconAction::OpenWindow(WindowId::Explorer),
+        },
+        DesktopIcon {
+            glyph: WindowId::Sheets.glyph(),
+            label: WindowId::Sheets.label(),
+            hint: "Кофис: таблица с формулами, CSV и XLSX",
+            action: IconAction::OpenWindow(WindowId::Sheets),
         },
         DesktopIcon {
             // ◎ (U+25CE) — геометрический блок, весь в Segoe UI Symbol.

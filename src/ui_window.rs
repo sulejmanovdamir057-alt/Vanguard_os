@@ -237,13 +237,15 @@ pub enum WindowId {
     Apps,
     Scripts,
     Explorer,
+    /// «Таблица» — электронная таблица (Кофис, этап 1: замена Excel).
+    Sheets,
     Trainer,
     Settings,
 }
 
 impl WindowId {
     /// Порядок здесь задаёт порядок кнопок на панели задач и в меню «Пуск».
-    pub const ALL: [WindowId; 12] = [
+    pub const ALL: [WindowId; 13] = [
         WindowId::Terminal,
         WindowId::Monitor,
         WindowId::Devices,
@@ -254,6 +256,7 @@ impl WindowId {
         WindowId::Apps,
         WindowId::Scripts,
         WindowId::Explorer,
+        WindowId::Sheets,
         WindowId::Trainer,
         WindowId::Settings,
     ];
@@ -280,6 +283,10 @@ impl WindowId {
             // «▦» занята Монитором; ▣ (U+25A3) — «заполненный файл», сосед
             // ▦ по таблице, гарантированно есть в Segoe UI Symbol.
             WindowId::Explorer => "▣",
+            // «▤» (U+25A4) — квадрат с горизонтальными полосами: таблица.
+            // Сосед ▦ занят Монитором, ▨ — Устройствами; блок U+25A0–U+25FF
+            // целиком в Segoe UI Symbol, что подгружается в app.rs.
+            WindowId::Sheets => "▤",
             WindowId::Trainer => "⚙",
             // «⚙» уже занята Тренером; ◈ (U+25C8) — сосед ◉, гарантированно
             // есть в Segoe UI Symbol, который подгружается в app.rs.
@@ -300,6 +307,7 @@ impl WindowId {
             WindowId::Apps => "Лаунчер",
             WindowId::Scripts => "Скрипты",
             WindowId::Explorer => "Файлы",
+            WindowId::Sheets => "Таблица",
             WindowId::Trainer => "Тренер",
             WindowId::Settings => "Настройки",
         }
@@ -319,6 +327,7 @@ pub struct VanguardWindows {
     pub apps: VanguardWindow,
     pub scripts: VanguardWindow,
     pub explorer: VanguardWindow,
+    pub sheets: VanguardWindow,
     pub trainer: VanguardWindow,
     pub settings: VanguardWindow,
 }
@@ -344,6 +353,9 @@ impl VanguardWindows {
             // Проводник шире «Скриптов»: у него ещё и строка пути, и панель
             // действий, и редактор справа.
             explorer: VanguardWindow::new("Vanguard Explorer", 760.0, 470.0),
+            // Кофис, этап 1: 12 столбцов по 64 px (A..L, 46+12·64=814) влезают
+            // в 880 без горизонтального скролла, строки виртуализированы.
+            sheets: VanguardWindow::new("Vanguard Sheets", 880.0, 640.0),
             trainer: VanguardWindow::new("Neural Trainer v0.1", 420.0, 340.0),
             settings: VanguardWindow::new("Vanguard Settings", 520.0, 430.0),
         }
@@ -370,6 +382,7 @@ impl VanguardWindows {
             WindowId::Apps => &mut self.apps,
             WindowId::Scripts => &mut self.scripts,
             WindowId::Explorer => &mut self.explorer,
+            WindowId::Sheets => &mut self.sheets,
             WindowId::Trainer => &mut self.trainer,
             WindowId::Settings => &mut self.settings,
         }
@@ -389,6 +402,7 @@ impl VanguardWindows {
             WindowId::Apps => &self.apps,
             WindowId::Scripts => &self.scripts,
             WindowId::Explorer => &self.explorer,
+            WindowId::Sheets => &self.sheets,
             WindowId::Trainer => &self.trainer,
             WindowId::Settings => &self.settings,
         }

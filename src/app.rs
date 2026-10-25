@@ -25,6 +25,10 @@ use crate::ui_window::{VanguardWindows, WindowId};
 mod fs_explorer;
 use fs_explorer::FsExplorer;
 
+/// Окно «Таблица» — «Кофис»: сетка с формулами, свой CSV и настоящие XLSX.
+mod sheets;
+use sheets::Sheets;
+
 
 /// Файл заметков блокнота. Пишется относительно CWD — как и все артефакты проекта.
 const NOTES_FILE: &str = "vanguard_notes.txt";
@@ -434,6 +438,9 @@ pub struct VanguardOSApp {
     // Отдельно от explorer_* выше — те рисуют плоский список vanguard_gen_*.py,
     // это — все диски машины с колонками и редактором.
     fs: FsExplorer,
+    // 📊 «Таблица» — «Кофис», этап 1: лист с формулами, CSV/XLSX. Движок формул
+    // в lib (`core::formula`), само окно — дочерний модуль `app/sheets.rs`.
+    sheets: Sheets,
     // 🧬 Самообучение (окно Neural Trainer): HF-модель для дообучения, счётчик
     // реплик в журнале диалогов, текстовый статус и флаг «тренировка идёт».
     trainer_hf_model: String,
@@ -613,6 +620,7 @@ impl VanguardOSApp {
             explorer_sel: None,
             explorer_code: String::new(),
             fs: FsExplorer::new(fs_bg),
+            sheets: Sheets::new(),
             explorer_status: String::from("Выберите скрипт из списка слева."),
             // 🧬 Самообучение: модель по умолчанию — та же, что в Ollama, но в
             // формате HuggingFace; переопределяется env VANGUARD_TRAIN_HF_MODEL
@@ -3096,6 +3104,11 @@ impl eframe::App for VanguardOSApp {
         // виджеты, раньше висевшие прямо на обоях.
         self.draw_terminal_window(ctx);
         self.draw_monitor_window(ctx);
+        // 📊 «Таблица» строго после терминала: её проверка клавиш сетки
+        // (sheets_keys) гейтится на фокусе, и «Пуск → фокус терминала» из
+        // focus_input_pending должен примениться ДО этой проверки — иначе
+        // Enter/стрелки уехали бы в сетку фонового окна.
+        self.draw_sheets_window(ctx);
 
         // ✦ Панель ИИ справа: поверх окон и панели задач. Свой порядок ввода
         // у неё внутри (Ctrl+Space и Esc она ловит сама), окнам ничего не мешает.
