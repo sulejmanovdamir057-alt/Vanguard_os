@@ -581,7 +581,7 @@ impl Desktop {
         const MENU_H: f32 = 520.0;
         // Скольким над панелью задач — как в Windows, меню почти касается её.
         const GAP: f32 = 6.0;
-        // Геометрия плиток: 4 колонки. Плиток 13 окон + браузер = 14 — они
+        // Геометрия плиток: 4 колонки. Плиток 14 окон + браузер = 15 — они
         // влезают в 4 ряда, пятый резервируется всегда как запас (и как высота
         // списка «Все приложения» ниже — он считается от GRID_ROWS).
         const TILE_H: f32 = 74.0;
@@ -1220,6 +1220,12 @@ fn default_icons() -> Vec<DesktopIcon> {
             label: WindowId::Sheets.label(),
             hint: "Кофис: таблица с формулами, CSV и XLSX",
             action: IconAction::OpenWindow(WindowId::Sheets),
+        },
+        DesktopIcon {
+            glyph: WindowId::Document.glyph(),
+            label: WindowId::Document.label(),
+            hint: "Кофис: документ с заголовками, жирным, курсивом и DOCX",
+            action: IconAction::OpenWindow(WindowId::Document),
         },
         DesktopIcon {
             // ◎ (U+25CE) — геометрический блок, весь в Segoe UI Symbol.

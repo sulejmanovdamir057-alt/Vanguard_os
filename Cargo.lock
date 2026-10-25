@@ -3910,6 +3910,7 @@ dependencies = [
  "encoding_rs",
  "glob",
  "md5",
+ "quick-xml 0.42.0",
  "rand",
  "regex",
  "rpassword",
@@ -3918,6 +3919,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "ureq",
+ "zip",
 ]
 
 [[package]]

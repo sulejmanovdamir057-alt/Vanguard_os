@@ -50,6 +50,15 @@ egui_extras = "0.28"
 # Крейт уже был в дереве (транзитивно), деплосой на диске не становится.
 encoding_rs = "0.8"
 
+# ── Кофис: окно «Документ» (замена Word) ──
+# .docx — это ZIP с XML внутри: читаем и пишем сами, крейтов под docx нет.
+# Оба крейта уже в дереве у calamine/rust_xlsxwriter — новых байт на диске нет.
+# default-features = false обязателен: иначе union с calamine ВКЛЮЧИТ дефолтные
+# zip (aes/bzip2/lzma/zstd/xz — ~10 лишних крейтов) и quick-xml (serde/async).
+# deflate хватает: Word и LibreOffice сжимают docx именно им.
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+
 # ── Раздельные бинарники: ядро и оболочка ──
 # Ядро (движок) и оболочка (egui-рендер) — два процесса. Общие типы и протокол
 # IPC — в src/lib.rs, чтобы протокол не разъехался. ИИ-помощник добавится позже.

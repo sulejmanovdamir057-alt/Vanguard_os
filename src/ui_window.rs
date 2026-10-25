@@ -239,13 +239,15 @@ pub enum WindowId {
     Explorer,
     /// «Таблица» — электронная таблица (Кофис, этап 1: замена Excel).
     Sheets,
+    /// «Документ» — текстовый редактор (Кофис, этап 2: замена Word).
+    Document,
     Trainer,
     Settings,
 }
 
 impl WindowId {
     /// Порядок здесь задаёт порядок кнопок на панели задач и в меню «Пуск».
-    pub const ALL: [WindowId; 13] = [
+    pub const ALL: [WindowId; 14] = [
         WindowId::Terminal,
         WindowId::Monitor,
         WindowId::Devices,
@@ -257,6 +259,7 @@ impl WindowId {
         WindowId::Scripts,
         WindowId::Explorer,
         WindowId::Sheets,
+        WindowId::Document,
         WindowId::Trainer,
         WindowId::Settings,
     ];
@@ -287,6 +290,9 @@ impl WindowId {
             // Сосед ▦ занят Монитором, ▨ — Устройствами; блок U+25A0–U+25FF
             // целиком в Segoe UI Symbol, что подгружается в app.rs.
             WindowId::Sheets => "▤",
+            // «¶» (U+00B6, pilcrow) — знак абзаца, классический символ
+            // текстового редактора. В Segoe UI основного набора, не Symbol.
+            WindowId::Document => "¶",
             WindowId::Trainer => "⚙",
             // «⚙» уже занята Тренером; ◈ (U+25C8) — сосед ◉, гарантированно
             // есть в Segoe UI Symbol, который подгружается в app.rs.
@@ -308,6 +314,7 @@ impl WindowId {
             WindowId::Scripts => "Скрипты",
             WindowId::Explorer => "Файлы",
             WindowId::Sheets => "Таблица",
+            WindowId::Document => "Документ",
             WindowId::Trainer => "Тренер",
             WindowId::Settings => "Настройки",
         }
@@ -328,6 +335,7 @@ pub struct VanguardWindows {
     pub scripts: VanguardWindow,
     pub explorer: VanguardWindow,
     pub sheets: VanguardWindow,
+    pub document: VanguardWindow,
     pub trainer: VanguardWindow,
     pub settings: VanguardWindow,
 }
@@ -356,6 +364,9 @@ impl VanguardWindows {
             // Кофис, этап 1: 12 столбцов по 64 px (A..L, 46+12·64=814) влезают
             // в 880 без горизонтального скролла, строки виртуализированы.
             sheets: VanguardWindow::new("Vanguard Sheets", 880.0, 640.0),
+            // Кофис, этап 2: документ шире «Таблицы» — строки текста тянутся
+            // на всю ширину листа, а не рвутся на 12 колонок.
+            document: VanguardWindow::new("Vanguard Document", 820.0, 620.0),
             trainer: VanguardWindow::new("Neural Trainer v0.1", 420.0, 340.0),
             settings: VanguardWindow::new("Vanguard Settings", 520.0, 430.0),
         }
@@ -383,6 +394,7 @@ impl VanguardWindows {
             WindowId::Scripts => &mut self.scripts,
             WindowId::Explorer => &mut self.explorer,
             WindowId::Sheets => &mut self.sheets,
+            WindowId::Document => &mut self.document,
             WindowId::Trainer => &mut self.trainer,
             WindowId::Settings => &mut self.settings,
         }
@@ -403,6 +415,7 @@ impl VanguardWindows {
             WindowId::Scripts => &self.scripts,
             WindowId::Explorer => &self.explorer,
             WindowId::Sheets => &self.sheets,
+            WindowId::Document => &self.document,
             WindowId::Trainer => &self.trainer,
             WindowId::Settings => &self.settings,
         }

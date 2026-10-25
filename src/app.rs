@@ -29,6 +29,11 @@ use fs_explorer::FsExplorer;
 mod sheets;
 use sheets::Sheets;
 
+/// Окно «Документ» — «Кофис», этап 2: текст с заголовками/жирным/курсивом,
+/// настоящие `.docx` (движок в lib, `core::doc`).
+mod document;
+use document::Document;
+
 
 /// Файл заметков блокнота. Пишется относительно CWD — как и все артефакты проекта.
 const NOTES_FILE: &str = "vanguard_notes.txt";
@@ -441,6 +446,9 @@ pub struct VanguardOSApp {
     // 📊 «Таблица» — «Кофис», этап 1: лист с формулами, CSV/XLSX. Движок формул
     // в lib (`core::formula`), само окно — дочерний модуль `app/sheets.rs`.
     sheets: Sheets,
+    // 📄 «Документ» — «Кофис», этап 2: текст с markdown-подмножеством, DOCX.
+    // Движок в lib (`core::doc`), окно — дочерний модуль `app/document.rs`.
+    document: Document,
     // 🧬 Самообучение (окно Neural Trainer): HF-модель для дообучения, счётчик
     // реплик в журнале диалогов, текстовый статус и флаг «тренировка идёт».
     trainer_hf_model: String,
@@ -580,6 +588,36 @@ impl VanguardOSApp {
                 fonts.families.get_mut(&egui::FontFamily::Monospace).unwrap().insert(0, "winmono".to_string());
             }
         }
+        // «Жирное» семейство для окна «Документ» (Кофис, этап 2). У egui 0.28
+        // в TextFormat есть только `italics` — жирность реализуется отдельной
+        // гарнитурой, на которую ссылается FontFamily::Name.
+        //
+        // ЛОВУШКА, из-за которой этот блок есть: непривязанный FontFamily::Name
+        // не даёт «тихий фолбэк», а ПАДАЕТ (epaint/fonts.rs:633 — «is not bound
+        // to any fonts»). Поэтому семейство собирается всегда, а не «только
+        // если нашёлся жирный шрифт»; ниже — цепочка фолбэков на уже
+        // загруженные шрифты.
+        let mut strong_fonts: Vec<String> = Vec::new();
+        let bold_path = ["C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\seguibld.ttf"]
+            .into_iter()
+            .find(|p| std::fs::metadata(p).is_ok());
+        if let Some(path) = bold_path {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts.font_data.insert("segoeb".to_string(), egui::FontData::from_owned(bytes));
+                strong_fonts.push("segoeb".to_string());
+            }
+        }
+        if strong_fonts.is_empty() {
+            // Жирного шрифта нет (не Windows / файл не прочитался): берём
+            // обычный Segoe, а он — шрифт egui по умолчанию. Текст останется
+            // читаемым, просто «жирность» не отличится.
+            if fonts.font_data.contains_key("segoe") {
+                strong_fonts.push("segoe".to_string());
+            } else {
+                strong_fonts.push("Ubuntu-Light".to_string());
+            }
+        }
+        fonts.families.insert(egui::FontFamily::Name("strong".into()), strong_fonts);
         cc.egui_ctx.set_fonts(fonts);
 
         let mut cpu_hist = VecDeque::with_capacity(20);
@@ -621,6 +659,7 @@ impl VanguardOSApp {
             explorer_code: String::new(),
             fs: FsExplorer::new(fs_bg),
             sheets: Sheets::new(),
+            document: Document::new(),
             explorer_status: String::from("Выберите скрипт из списка слева."),
             // 🧬 Самообучение: модель по умолчанию — та же, что в Ollama, но в
             // формате HuggingFace; переопределяется env VANGUARD_TRAIN_HF_MODEL
@@ -3109,6 +3148,11 @@ impl eframe::App for VanguardOSApp {
         // focus_input_pending должен примениться ДО этой проверки — иначе
         // Enter/стрелки уехали бы в сетку фонового окна.
         self.draw_sheets_window(ctx);
+
+        // 📄 «Документ» — Кофис, этап 2. Своих глобальных клавиш у него нет:
+        // весь ввод идёт в TextEdit, который сам их обрабатывает, поэтому
+        // порядок относительно терминала не критичен (в отличие от «Таблицы»).
+        self.draw_document_window(ctx);
 
         // ✦ Панель ИИ справа: поверх окон и панели задач. Свой порядок ввода
         // у неё внутри (Ctrl+Space и Esc она ловит сама), окнам ничего не мешает.
