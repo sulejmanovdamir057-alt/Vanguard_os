@@ -161,6 +161,10 @@ fn handle_client(
             Request::HwDevices => send(&mut writer, &hw_devices()),
             // ── Сеть: только чтение, опрос PowerShell + netsh ──
             Request::NetStatus => send(&mut writer, &net_status()),
+            // ── Сеть: вкл/выкл адаптера — через runas-мост (UAC) ──
+            Request::SetAdapter { name, enable } => {
+                send(&mut writer, &set_adapter(&name, enable))
+            }
             Request::SetDriver { id, enabled } => {
                 send(&mut writer, &set_driver(&id, enabled))
             }
@@ -320,6 +324,42 @@ fn parse_wifi(text: &str) -> Vec<NetWifi> {
         }
     }
     out
+}
+
+/// Включение/отключение адаптера (окно «Сеть»). `Enable/Disable-NetAdapter`
+/// требуют повышенных прав — идём через runas-мост (`vlaunch runas powershell`,
+/// UAC подтверждает пользователь: авто-подтверждения в этой системе нет).
+/// Мост отвечает сразу после отправки запроса, поэтому «успех» здесь значит
+/// ровно «запрос повышенных прав ушёл» — реально состояние покажет только
+/// свежий `NetStatus` по кнопке «Обновить».
+fn set_adapter(name: &str, enable: bool) -> Response {
+    if name.is_empty() || name.len() > 300 || name.contains('\0') {
+        return Response::err(String::from("кривое имя адаптера"));
+    }
+    // Имя уходит в одинарные кавычки PowerShell: внутри них литеральны и `$`,
+    // и `&`, и пробелы; одинарная кавычка внутри имени удваивается (правило
+    // single-quoted string) — инъекция новой команды отсекается кавычками.
+    let escaped = name.replace('\'', "''");
+    let cmd = if enable {
+        format!("Enable-NetAdapter -Name '{}' -Confirm:$false", escaped)
+    } else {
+        format!("Disable-NetAdapter -Name '{}' -Confirm:$false", escaped)
+    };
+    // Правила моста: args[0] — режим, args[1] — цель, хвост vlaunch
+    // склеивает пробелами в lpParameters одной строкой. `-Command` обязан быть
+    // последним параметром powershell.exe: всё, что идёт после него, система
+    // читает как текст команды, и пробелы в имени адаптера переживают
+    // пересборку argv (проверенный путь `runas <exe>` из ShellAction::Elevate).
+    let args = ["runas", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", &cmd];
+    match launcher::run(&args) {
+        Ok(t) => Response::ok(format!(
+            "{} «{}»: запрос повышенных прав отправлен ({}) — подтвердите UAC и нажмите «Обновить»",
+            if enable { "Включение" } else { "Отключение" },
+            name,
+            t
+        )),
+        Err(e) => Response::err(e),
+    }
 }
 
 /// Переключатель виртуального драйвера: пишет `enabled` в его `driver.json`

@@ -470,6 +470,9 @@ pub struct VanguardOSApp {
     wifi_hw: bool,
     net_status: String,
     net_pending: Option<Receiver<Result<NetView, String>>>,
+    /// Приём ответа на вкл/выкл адаптера (SetAdapter): отдельный канал от
+    /// опроса — действие может ждать UAC, пока опрос уже готов ответить.
+    net_act_pending: Option<Receiver<Result<String, String>>>,
     // 🌍 Индикатор интернета в трее: обновляет фоновый TCP-пробник из new().
     net_online: Arc<AtomicBool>,
     // 📈 Живые скорости сети из телеметрии оболочки: снапшот `net_rates` по
@@ -627,6 +630,7 @@ impl VanguardOSApp {
             wifi_hw: false,
             net_status: String::new(),
             net_pending: None,
+            net_act_pending: None,
             net_online: Arc::new(AtomicBool::new(false)),
             net_rates: Vec::new(),
             net_hist: VecDeque::new(),
@@ -2006,6 +2010,7 @@ impl VanguardOSApp {
     /// замыкание держит borrow поля, а net_call — метод всего `self`.
     fn draw_networks_window(&mut self, ctx: &egui::Context) {
         let mut want_call = false;
+        let mut want_act: Option<(String, bool)> = None;
         self.windows.networks.show(ctx, |ui| {
             let dim = egui::Color32::from_rgb(85, 85, 85);
             if self.net_status.is_empty() && self.net_pending.is_none() {
@@ -2137,6 +2142,8 @@ impl VanguardOSApp {
                             ui.colored_label(egui::Color32::from_rgb(120, 120, 130), &a.desc);
                         }
                         // Адреса одной строкой; пустые поля просто не показываем.
+                        // Справа — вкл/выкл адаптера: уходит в ядро → runas-мост,
+                        // UAC подтверждает пользователь (авто-подтверждения нет).
                         let mut row = Vec::new();
                         if !a.ipv4.is_empty() {
                             row.push(format!("IPv4: {}", a.ipv4));
@@ -2147,12 +2154,28 @@ impl VanguardOSApp {
                         if !a.dns.is_empty() {
                             row.push(format!("DNS: {}", a.dns));
                         }
-                        if !row.is_empty() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(160, 160, 170),
-                                row.join("   ·   "),
-                            );
-                        }
+                        ui.horizontal(|ui| {
+                            if !row.is_empty() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(160, 160, 170),
+                                    row.join("   ·   "),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                // «Up» у Get-NetAdapter — заглавными в любом регистре вывода.
+                                let up = a.status.eq_ignore_ascii_case("Up");
+                                let label = if up { "⊘ Откл." } else { "● Вкл." };
+                                let resp = ui.add_enabled(self.net_act_pending.is_none(), egui::Button::new(label));
+                                if resp.clicked() {
+                                    want_act = Some((a.name.clone(), !up));
+                                }
+                                resp.on_hover_text(if up {
+                                    "Отключить адаптер — PowerShell запросит повышенные права (UAC)"
+                                } else {
+                                    "Включить адаптер — PowerShell запросит повышенные права (UAC)"
+                                });
+                            });
+                        });
                     }
                 });
 
@@ -2191,6 +2214,11 @@ impl VanguardOSApp {
         if want_call {
             self.net_call();
         }
+        // Действие отложено до show(): замыкание держит borrow полей, net_act —
+        // метод всего self (тот же приём, что want_call).
+        if let Some((name, enable)) = want_act {
+            self.net_act(name, enable);
+        }
     }
 
     /// Запрос к ядру для окна «Сеть» — всегда [`Request::NetStatus`], других
@@ -2222,8 +2250,49 @@ impl VanguardOSApp {
         });
     }
 
-    /// Чтение ответа опроса сети: снимает задачу и подводит bg_tasks к нулю.
+    /// Вкл/выкл адаптера через ядро (SetAdapter → runas-мост). UAC-диалог
+    /// подтверждает пользователь, итог виден по свежему опросу — поэтому здесь
+    /// статус только «запрос ушёл», а не «адаптер переключён».
+    fn net_act(&mut self, name: String, enable: bool) {
+        if self.net_act_pending.is_some() {
+            self.net_status = String::from("Предыдущий запрос ещё идёт…");
+            return;
+        }
+        let req = Request::SetAdapter { name: name.clone(), enable };
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        self.net_act_pending = Some(rx);
+        self.net_status = if enable {
+            format!("Запрос на включение «{}»…", name)
+        } else {
+            format!("Запрос на отключение «{}»…", name)
+        };
+        self.shell.bg_tasks.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let payload: Result<String, String> = (|| {
+                let json = serde_json::to_string(&req)
+                    .map_err(|e| format!("сериализация: {}", e))?;
+                let reply = crate::ipc_client::call(&json);
+                if !reply.ok {
+                    return Err(reply.text.trim().to_string());
+                }
+                Ok(reply.text.trim().to_string())
+            })();
+            let _ = tx.send(payload);
+            // fetch_sub намеренно не здесь — дренирует update(), как у fs_spawn.
+        });
+    }
+
+    /// Ответы сети: два независимых канала — опрос [`Request::NetStatus`] и
+    /// действие [`Request::SetAdapter`] — оба дренируются безусловно
+    /// (принцип fs_drain: ответ обязан дочитаться, иначе bg_tasks залипнет,
+    /// а repaint-гард будет крутить кадры впустую).
     fn net_drain(&mut self) {
+        self.net_drain_status();
+        self.net_drain_act();
+    }
+
+    /// Чтение ответа опроса сети: снимает задачу и подводит bg_tasks к нулю.
+    fn net_drain_status(&mut self) {
         let Some(rx) = &self.net_pending else { return; };
         let payload = match rx.try_recv() {
             Ok(p) => p,
@@ -2243,6 +2312,24 @@ impl VanguardOSApp {
             self.wifi = v.wifi;
             self.wifi_hw = v.wifi_hw;
         }
+    }
+
+    /// Ответ на вкл/выкл адаптера: мост отвечает после отправки UAC-запроса,
+    /// фактическое состояние придёт только со следующим «Обновить».
+    fn net_drain_act(&mut self) {
+        let Some(rx) = &self.net_act_pending else { return; };
+        let payload = match rx.try_recv() {
+            Ok(p) => p,
+            Err(mpsc::TryRecvError::Empty) => return,
+            // Поток умер, не отправив ответа: иначе pending и bg_tasks залипнут.
+            Err(mpsc::TryRecvError::Disconnected) => Err(String::from("поток действия оборвался")),
+        };
+        self.net_act_pending = None;
+        self.shell.bg_tasks.fetch_sub(1, Ordering::SeqCst);
+        self.net_status = match payload {
+            Ok(t) => t,
+            Err(e) => format!("Ошибка: {}", e),
+        };
     }
 
     /// 🚀 Лаунчер: слева установленные приложения (`apps/`), справа магазин
