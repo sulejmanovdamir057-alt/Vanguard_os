@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import ipaddress
 import subprocess
 import time
 import html as htmllib
@@ -222,14 +223,44 @@ def normalize_url(url: str) -> str:
     )
 
 
+def _default_scheme(host: str) -> str:
+    """Схема по умолчанию для ввода без `://`. Loopback и IP-литералы получают
+    `http` — локальные сервисы (в том числе этот же сервер на :8787) TLS не
+    держат, и `https://` к ним падает с `SSL: WRONG_VERSION_NUMBER`. Всем
+    прочим — `https`, как в настоящих браузерах."""
+    if host.lower() == "localhost":
+        return "http"
+    try:
+        return "http" if ipaddress.ip_address(host).is_private else "https"
+    except ValueError:
+        # Не IP-литерал (домен, кириллица, мусор) — пробуем https.
+        return "https"
+
+
+def _url_error_text(e: Exception, url: str) -> str:
+    """Текст ошибки загрузки на русском. Самый частый случай — хост не
+    разрезолвился (`socket.gaierror`, на Windows это `[Errno 11001]
+    getaddrinfo failed`): в адресной строке это обычно опечатка, локальное имя
+    или просто не-домен. Сырой errno Python юзеру ничего не говорит, поэтому
+    отвечаем по существу и показываем хост."""
+    reason = getattr(e, "reason", None)
+    if isinstance(reason, socket.gaierror):
+        host = urllib.parse.urlsplit(url).hostname or url
+        return f"хост «{host}» не найден — проверьте адрес"
+    return f"загрузка не удалась: {e}"
+
+
 @app.post("/api/proxy")
 def proxy(body: UrlIn):
     """Загрузка страницы сервером: http/https, лимит 2 МБ и 15 с."""
     url = body.url.strip()
+    if not url:
+        raise HTTPException(400, "пустой адрес")
     if "://" not in url:
-        url = "https://" + url
+        url = _default_scheme(urllib.parse.urlsplit("//" + url).hostname or "") + "://" + url
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise HTTPException(400, "только http/https")
+    url_orig = url
     url = normalize_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": "VanguardBrowser/0.1"})
     try:
@@ -238,7 +269,9 @@ def proxy(body: UrlIn):
             ctype = resp.headers.get("Content-Type", "")
             final = resp.geturl()
     except Exception as e:
-        raise HTTPException(502, f"загрузка не удалась: {e}")
+        # Хост показываем из исходного URL: в нормализованном кириллица уже
+        # punycode (`xn--…`), а юзер вводил по-человечески.
+        raise HTTPException(502, _url_error_text(e, url_orig))
     enc = "utf-8"
     if "charset=" in ctype:
         enc = ctype.split("charset=")[-1].split(";")[0].strip() or "utf-8"

@@ -902,6 +902,14 @@ binds anything but loopback. CWD must be the repo root when the shell spawns the
 `.py` path is relative, same rule as `/run`); `server.py` itself resolves everything through
 `__file__`. Stage 2 (WebView2 embedding) is not started.
 
+The address bar feeds `/api/proxy` raw text, so two fixes live in `proxy()` (2026-10-25) and are
+easy to regress: **scheme defaulting is host-aware** — `localhost`/`127.*`/private IP-literals get
+`http://` (a local service has no TLS, and `https://` to it fails `SSL: WRONG_VERSION_NUMBER`),
+everything else gets `https://`; and a **`socket.gaierror` maps to a readable Russian message**
+(«хост «X» не найден») instead of the raw `[Errno 11001] getaddrinfo failed`, since a typo or a
+non-domain in the address bar is the common case. The host shown comes from the **pre-normalized**
+URL — after `normalize_url` a Cyrillic host is punycode (`xn--…`).
+
 ## Self-finetune loop — Neural Trainer window (added 2026-10-12)
 
 The app can fine-tune its own model on its own dialogues. The honest loop (not model collapse):
