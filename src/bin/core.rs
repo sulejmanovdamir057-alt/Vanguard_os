@@ -157,6 +157,10 @@ fn handle_client(
             Request::RunGoApp { dir, entry } => {
                 send(&mut writer, &run_go_app(&dir, &entry));
             }
+            // ── Java-приложения: компиляция (javac) и запуск отдельным процессом ──
+            Request::RunJavaApp { dir, entry } => {
+                send(&mut writer, &run_java_app(&dir, &entry));
+            }
             // ── Диспетчер устройств: только чтение, опрос через PowerShell ──
             Request::HwDevices => send(&mut writer, &hw_devices()),
             // ── Сеть: только чтение, опрос PowerShell + netsh ──
@@ -715,6 +719,155 @@ fn go_build(root: &Path, src: &Path) -> Result<PathBuf, String> {
         return Err(String::from("go build не создал exe"));
     }
     Ok(out)
+}
+
+/// Java-приложение: компиляция javac'ом и запуск отдельным процессом. JVM
+/// стартует за ~0.5–1 с — запросом в ядро, клиент держит `bg_tasks`. Ответ — PID
+/// строкой, ошибка — хвост вывода javac.
+fn run_java_app(dir: &str, entry: &str) -> Response {
+    match java_build_and_run(dir, entry) {
+        Ok(pid) => Response::ok(pid),
+        Err(e) => Response::err(e),
+    }
+}
+
+/// Java-вход: та же схема «проверить пути → собрать → запустить», что у C#/Go.
+/// `.jar` не собирается вовсе — это готовый артефакт, `java -jar` сразу.
+fn java_build_and_run(dir: &str, entry: &str) -> Result<String, String> {
+    let (root, src) = app_src(dir, entry)?;
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // javaw предпочтительнее java: stdout/stderr процесса идут в null, так что
+    // консольное окно java.exe было бы пустым шумом рядом с GUI. javaw есть и в
+    // JRE; для `.java` настоящую проверку даст javac внутри java_build.
+    let java = jdk_tool("javaw.exe").or_else(|_| jdk_tool("java.exe"))?;
+    let args: Vec<std::ffi::OsString> = match ext.as_str() {
+        "jar" => vec![std::ffi::OsString::from("-jar"), src.as_os_str().to_owned()],
+        "java" => {
+            let classes = java_build(&root, &src)?;
+            // Главный класс = имя файла: javac кладёт `Main.class` в корень
+            // -d-каталога только для default package. Файл с `package` уйдёт в
+            // подкаталог — проверка ниже честно ответит ошибкой, а не молчанием.
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Main");
+            vec![
+                std::ffi::OsString::from("-cp"),
+                classes.as_os_str().to_owned(),
+                std::ffi::OsString::from(stem),
+            ]
+        }
+        other => return Err(format!("не Java-вход: .{}", other)),
+    };
+    spawn_java(&java, &args, &root)
+}
+
+/// Одиночный `.java` → классы через `javac -encoding UTF-8 -d <temp> file.java`:
+/// без build-файла и без jar (один файл, как однофайловый `.go`). Результат —
+/// в %TEMP%, как у csc/go (`store/` под git). Каталог классов перед сборкой
+/// вычищается — иначе переименованный/удалённый класс прошлой версии остался бы
+/// в classpath и лежал там молча.
+fn java_build(root: &Path, src: &Path) -> Result<PathBuf, String> {
+    let javac = jdk_tool("javac.exe")?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+    let parent = src
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("app");
+    let out = std::env::temp_dir().join(format!("vanguard_java_{}_{}", parent, stem));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out)
+        .map_err(|e| format!("не удалось создать {} : {}", out.display(), e))?;
+    let res = std::process::Command::new(&javac)
+        // UTF-8 обязателен на JDK < 18: там дефолт — codepage системы (RU =
+        // cp1251), исходник в UTF-8 превратился бы в мусор. На 18+ (JEP 400)
+        // дефолт уже UTF-8, но флаг безвреден и делает поведение одинаковым.
+        .args(["-encoding", "UTF-8", "-d"])
+        .arg(&out)
+        .arg(src)
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("javac не запустился (нужен JDK, не JRE): {}", e))?;
+    if !res.status.success() {
+        return Err(launcher::output_tail(&res.stdout, &res.stderr));
+    }
+    if !out.join(format!("{}.class", stem)).is_file() {
+        return Err(format!(
+            "javac не создал {}.class — главный класс должен называться как файл (default package)",
+            stem
+        ));
+    }
+    Ok(out)
+}
+
+/// Путь к утилите JDK (`java.exe`/`javac.exe`). Та же ловушка старого PATH,
+/// что у `go_tool()`: сессия, пережившая установку JDK, приносит PATH без Java.
+/// Кандидаты: PATH → `JAVA_HOME\bin` → Oracle javapath (стандартная точка
+/// установщика; на этой машине `java`/`javac` уже в PATH именно оттуда) →
+/// `Program Files\Java\*\bin` (версии в именах) → `%USERPROFILE%\.jdks\*\bin`
+/// (туда IntelliJ ставит скачанные JDK). JRE отсекается сам: в его `bin` нет
+/// javac — и ошибка скажет «нужен JDK, не JRE».
+fn jdk_tool(name: &str) -> Result<PathBuf, String> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(name);
+            if p.is_file() {
+                cands.push(p);
+                break;
+            }
+        }
+    }
+    if let Some(jh) = std::env::var_os("JAVA_HOME") {
+        cands.push(Path::new(&jh).join("bin").join(name));
+    }
+    cands.push(
+        PathBuf::from(r"C:\Program Files\Common Files\Oracle\Java\javapath").join(name),
+    );
+    for base in [
+        Path::new(r"C:\Program Files\Java"),
+        Path::new(r"C:\Program Files\Eclipse Adoptium"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for e in entries.flatten() {
+                let p = e.path().join("bin").join(name);
+                if p.is_file() {
+                    cands.push(p);
+                }
+            }
+        }
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE") {
+        if let Ok(entries) = std::fs::read_dir(Path::new(&up).join(".jdks")) {
+            for e in entries.flatten() {
+                let p = e.path().join("bin").join(name);
+                if p.is_file() {
+                    cands.push(p);
+                }
+            }
+        }
+    }
+    cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!(
+            "{} не найден — нужен JDK (не JRE): ни в PATH, ни в JAVA_HOME, ни в стандартных каталогах установки",
+            name
+        )
+    })
+}
+
+/// Старт JVM отдельным процессом с argv — та же политика, что у [`spawn_built`]
+/// (stdio null, PID строкой), но JVM нужен свой argv (`-cp`/`-jar`).
+fn spawn_java(java: &Path, args: &[std::ffi::OsString], root: &Path) -> Result<String, String> {
+    let child = std::process::Command::new(java)
+        .args(args)
+        .current_dir(root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("не удалось запустить {}: {}", java.display(), e))?;
+    Ok(child.id().to_string())
 }
 
 /// Одиночный `.cs` → exe через csc.exe .NET Framework — он входит в каждую

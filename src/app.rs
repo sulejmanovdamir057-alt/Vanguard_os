@@ -179,15 +179,20 @@ fn launch_app_soft(
     log_tx: &Option<Sender<AiEvent>>,
     app: &apps::AppInfo,
 ) -> Result<AppLaunch, String> {
-    if !apps::is_cs(&app.manifest.entry) && !apps::is_go(&app.manifest.entry) {
+    if !apps::is_cs(&app.manifest.entry)
+        && !apps::is_go(&app.manifest.entry)
+        && !apps::is_java(&app.manifest.entry)
+    {
         return apps::launch_app(app).map(AppLaunch::Pid);
     }
-    // Скомпилированные входы (C#/Go) собирает ядро — секунды, поэтому в фоне
+    // Скомпилированные входы (C#/Go/Java) собирает ядро — секунды, поэтому в фоне
     // и под bg_tasks, кадр не держим; итог придёт токеном в чат.
     let dir = app.dir.to_string_lossy().into_owned();
     let entry = app.manifest.entry.clone();
     let (req, tag) = if apps::is_cs(&entry) {
         (Request::RunCsApp { dir, entry }, "C#")
+    } else if apps::is_java(&entry) {
+        (Request::RunJavaApp { dir, entry }, "JAVA")
     } else {
         (Request::RunGoApp { dir, entry }, "GO")
     };

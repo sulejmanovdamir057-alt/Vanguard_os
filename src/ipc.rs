@@ -189,6 +189,11 @@ pub enum Request {
     /// клиент держит `bg_tasks`). Ответ — PID строкой, ошибка — хвост вывода
     /// сборщика. `dir`/`entry` — те же правила, что у C#.
     RunGoApp { dir: String, entry: String },
+    /// Java-вход приложения (`.java` → компиляция javac в ядре, `.jar` → `java -jar`
+    /// сразу): та же кухня, что `RunGoApp` (секунды, `bg_tasks`). Ответ — PID
+    /// строкой, ошибка — хвост вывода javac. `dir`/`entry` — те же правила, что
+    /// у C#/Go; нужен JDK, не JRE.
+    RunJavaApp { dir: String, entry: String },
     /// Сохранить Python-код, присланный ИИ, в `vanguard_gen_<id>.py`.
     SaveScript {
         code: String,

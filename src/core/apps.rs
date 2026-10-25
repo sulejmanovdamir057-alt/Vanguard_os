@@ -71,6 +71,19 @@ pub fn is_go(entry: &str) -> bool {
     )
 }
 
+/// Java-вход (`.java` — исходник, `.jar` — готовый артефакт): компиляция javac'ом
+/// — тяжёлый путь через ядро ([`Request::RunJavaApp`]), ровно как у C# и Go —
+/// см. [`is_cs`]. Нужен JDK (не JRE: в JRE нет javac) — ядро отвечает понятной
+/// ошибкой, если утилиты нет.
+///
+/// [`Request::RunJavaApp`]: crate::ipc::Request::RunJavaApp
+pub fn is_java(entry: &str) -> bool {
+    matches!(
+        entry.to_ascii_lowercase().rsplit_once('.').map(|(_, e)| e),
+        Some("java" | "jar")
+    )
+}
+
 /// Идентификатор должен быть именем папки, а не путём: без этого install/uninstall
 /// открыли бы переход на уровень выше прямо из строки запроса.
 fn check_id(id: &str) -> Result<(), String> {
@@ -163,6 +176,11 @@ pub fn launch_app(app: &AppInfo) -> Result<u32, String> {
         other if is_go(other) => {
             return Err(String::from(
                 "Go-вход: сборка идёт в ядре (Request::RunGoApp), не через launch_app",
+            ))
+        }
+        other if is_java(other) => {
+            return Err(String::from(
+                "Java-вход: компиляция идёт в ядре (Request::RunJavaApp), не через launch_app",
             ))
         }
         other => return Err(format!("неизвестный тип входа: .{}", other)),
