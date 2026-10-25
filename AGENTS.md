@@ -913,20 +913,20 @@ everything else gets `https://`; and a **`socket.gaierror` maps to a readable Ru
 non-domain in the address bar is the common case. The host shown comes from the **pre-normalized**
 URL — after `normalize_url` a Cyrillic host is punycode (`xn--…`).
 
-## «Кофис» — окно «Таблица» (added 2026-10-25, коммит `3c45a63`)
+## «Кофис» — окна «Таблица» и «Документ» (added 2026-10-25)
 
-Замена Excel на Rust, этап 1 из трёх («Таблица» / «Документ» / «Презентация» — каждое
-отдельным коммитом).
+Замена Office на Rust, этапы отдельными коммитами: «Таблица» (`3c45a63`) /
+«Документ» (`635b9e3`) / «Презентация» (не начат).
 Читает и пишет настоящие `.xlsx` (calamine + rust_xlsxwriter) и `.csv` (свой RFC4180-парсер);
-сетка с формулами — движок `src/core/formula.rs` (lib) с **первыми юнит-тестами проекта**:
-`cargo test --lib` = 16 passed / 1 ignored.
+сетка с формулами — движок `src/core/formula.rs` (lib) с **первыми юнит-тестами проекта**.
+`cargo test --lib` = **29 passed / 1 ignored** (16 формульных + 13 документных).
 
 | piece | where | behavior |
 |---|---|---|
 | движок формул | `src/core/formula.rs` | `Sheet::{new,set,raw,value,cells}`, ленивая пересчётная кэш; `classify` → `CellInput::{Formula,Number,Text,Empty}`; `col_name`/`cell_name`; русские ошибки `EvalError::as_str` |
 | окно | `src/app/sheets.rs` (дочерний модуль `app`) | `Sheets` (лист, выделение, бар формулы, путь, статус), `sheets_ui`/`sheets_keys`, файловый блок; `impl VanguardOSApp::draw_sheets_window` |
 | регистрация | `src/ui_window.rs` | `WindowId::Sheets` во всех 8 местах, глиф `▤`, 880×640 |
-| стол | `src/desktop.rs` | иконка после «Файлов», hint «Кофис: таблица с формулами, CSV и XLSX»; `GRID_ROWS` 3→5 (13 окон = 4 ряда + браузер = 5) |
+| стол | `src/desktop.rs` | иконки Кофиса после «Файлов»; `GRID_ROWS` 3→5 (14 окон = 4 ряда + браузер = 5) |
 | зависимости | `Cargo.toml` | `calamine` (чтение xlsx), `rust_xlsxwriter` (запись), `egui_extras` (TableBuilder), `encoding_rs` (cp1251/BOM) |
 
 Геометрия: `MIN_COLS=12` (A..L: 46+12·64=814 влезает в 880 без h-scroll), `MAX_COLS=64`,
@@ -966,6 +966,54 @@ URL — after `normalize_url` a Cyrillic host is punycode (`xn--…`).
   `Formula::new(...)`.
 - Известное упрощение модели (в док-строке `sheets.rs`): текстовые ячейки, похожие на числа,
   при загрузке становятся числами; даты — текстом. Честное упрощение, не баг.
+
+### Этап 2 «Документ» (`635b9e3`) — замена Word
+
+Хранение — markdown-подмножество: `#`/`##`/`### ` (без пробела после решёток — не заголовок),
+`**bold**`, `*italic*`, `\n` = абзац; уровни >3 ужимаются до 3 при чтении. Движок в lib —
+тесты round-trip гоняются `cargo test --lib` без GUI.
+
+| piece | where | behavior |
+|---|---|---|
+| движок документов | `src/core/doc.rs` (lib) | `parse_inline`/`parse_line` (маркеры → `Span`), `docx_to_text` (quick-xml по `word/document.xml` внутри ZIP), `text_to_docx` (собирает ZIP через crate `zip`, `Write + Seek` → тестируется в `Cursor` без файлов), файловые обёртки `read_document`/`write_document` (выбор формата по расширению), лимит `MAX_DOC_BYTES` = 8 МиБ |
+| окно | `src/app/document.rs` (дочерний модуль `app`) | `Document` (текст, путь, статус, выделение, `cursor_fix`); один `TextEdit::multiline` + кастомный `layouter` (`doc_layout_job` собирает `LayoutJob` с секциями); кнопки Ж/К/З1-З3 работают по выделению прошлого кадра |
+| регистрация | `src/ui_window.rs` | `WindowId::Document` во всех 8 местах, глиф `¶` (U+00B6, pilcrow), 820×620 |
+| шрифт | `app.rs` (fonts-блок) | семейство `FontFamily::Name("strong")` — egui 0.28 не имеет `TextFormat::bold` (только `italics`), жирность идёт отдельной гарнитурой |
+| зависимости | `Cargo.toml` | `zip = { version = "9.1", default-features = false, features = ["deflate"] }` + `quick-xml = "0.42"` — оба уже в дереве у calamine/rust_xlsxwriter |
+
+**Инвариант галеи**: `doc_layout_job` обязан воспроизводить исходный текст байт-в-байт,
+включая маркеры (те просто рисуются другим форматом) — egui считает позиции курсора по
+символам галеи, съеденный `**` поехал бы курсором на два символа в каждой строке с жирным.
+
+Ловушки, найденные при написании:
+
+- **quick-xml 0.42 отдаёт сущности отдельным событием**: `&amp;`/`&#65;` — это
+  `Event::GeneralRef`, не `Event::Text`; проглоченное молча теряло бы все `<`, `&`, кавычки
+  чужого документа. Своя `decode_entity` разбирает `amp/lt/gt/quot/apos` и числовые `#`/`#x`,
+  неизвестная сущность возвращается как есть.
+- `<w:br>`/`<w:tab>` стоят внутри `<w:r>`, но **вне** `<w:t>` — писать в `run_text` напрямую,
+  минуя проверку `in_text`. Самозакрывающийся `<w:p/>` приходит как `Event::Empty` (без
+  закрывающего `</w:p>`) — обрабатывается как пара `start_p`+`end_p`; финальный `end_p` на
+  Eof гейтится флагом `in_p`, иначе round-trip получает лишний `\n` в конце.
+- Читать маркеры накоплением **владельческих спанов** с слиянием одинакового формата, а не
+  стримингово «открыть/закрыть по мере чтения»: закрытие в конце каждого run'а даёт
+  `**жирный и **` вместо `**жирный** и `. Маркеры ставятся в `end_p`.
+- Заголовок пишется **и** `w:pStyle` (`Heading1..3` — по нему Word строит навигатор), **и**
+  `w:outlineLvl` (уровень − 1) — читается по обоим признакам; кегль — прямым форматированием
+  `w:sz` в rPr каждого run'а (styles.xml в пакете нет). `w:b` без атрибута = ВКЛ,
+  `w:val="0"` = выкл.
+- **egui 0.28 `TextFormat` не имеет `bold`** (только `italics`) → жирность через
+  `FontFamily::Name("strong")`, регистрируемого в fonts-блоке `app.rs` с фолбэком
+  (`segoeuib.ttf` → `segoe` → `Ubuntu-Light`). Непривязанный `Name` **падает**
+  (epaint/fonts.rs:633), так что семейство собирается всегда, даже без жирного шрифта.
+  В epaint 0.28 `FontFamily::Name` — `Arc<str>`, а не `Cow`.
+- `cursor_range` отдаёт char-индексы (`as_sorted_char_range`), а срезы текста — байтовые:
+  для кириллицы (2 байта на символ) нужны `char_to_byte`/`byte_to_char`; кнопки читают
+  выделение **прошлого** кадра (TextEdit ещё не отрисован в кадре клика), а курсор возвращает
+  `cursor_fix` через `TextEdit::load_state`/`store` **после** show() — иначе double-insert.
+- `TextEdit` сам не скроллится, высота его галеи = высота всего текста: текст лежит в
+  `ScrollArea::vertical` с `max_height` от числа строк. Синхронное чтение файлов из оболочки
+  (как у «Таблицы») — движок docx живёт в этом процессе, IPC был бы лишним кругом.
 
 ## Self-finetune loop — Neural Trainer window (added 2026-10-12)
 
