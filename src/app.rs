@@ -12,7 +12,7 @@ use rand::Rng;
 // Подключение внутренних модулей проекта
 use vanguard_os_lib::ai_core::{AiEvent, VanguardAction, configured_model, configured_url};
 use vanguard_os_lib::core::apps;
-use vanguard_os_lib::core::telemetry::SystemMetrics;
+use vanguard_os_lib::core::telemetry::{NetRate, SystemMetrics};
 use vanguard_os_lib::core::shell::{script_id_from_path, ShellAction, VanguardShell};
 use vanguard_os_lib::ipc::{DeviceEntry, DeviceView, FsEntry, FsFile, FsListing, NetAdapter, NetView, NetWifi, Request, VirtualDriver};
 use crate::desktop::{Desktop, DesktopHost, DesktopIntent, INPUT_FIELD_ID};
@@ -152,6 +152,18 @@ fn resolve_term(cwd: &str, target: &str) -> String {
         target.to_string()
     } else {
         format!("{}\\{}", cwd, target)
+    }
+}
+
+/// Человекочитаемая скорость из байт/с для строк адаптеров и графика.
+/// Порог 1024 — те же КБ/МБ, что в сетевых окнах Windows.
+fn fmt_bps(bps: u64) -> String {
+    if bps >= 1024 * 1024 {
+        format!("{:.1} МБ/с", bps as f64 / (1024.0 * 1024.0))
+    } else if bps >= 1024 {
+        format!("{:.1} КБ/с", bps as f64 / 1024.0)
+    } else {
+        format!("{} Б/с", bps)
     }
 }
 
@@ -460,6 +472,11 @@ pub struct VanguardOSApp {
     net_pending: Option<Receiver<Result<NetView, String>>>,
     // 🌍 Индикатор интернета в трее: обновляет фоновый TCP-пробник из new().
     net_online: Arc<AtomicBool>,
+    // 📈 Живые скорости сети из телеметрии оболочки: снапшот `net_rates` по
+    // номеру тика + хвост суммарных байт/с для графика в окне «Сеть».
+    net_rates: Vec<NetRate>,
+    net_hist: VecDeque<(f64, f64)>,
+    net_hist_tick: u64,
     /// Рабочий стол: раскладка иконок, контекстное меню и прочее собственное
     /// состояние. Всё, что рисуется на CentralPanel после заставки, живёт в desktop.rs.
     desktop: Desktop,
@@ -611,6 +628,9 @@ impl VanguardOSApp {
             net_status: String::new(),
             net_pending: None,
             net_online: Arc::new(AtomicBool::new(false)),
+            net_rates: Vec::new(),
+            net_hist: VecDeque::new(),
+            net_hist_tick: 0,
             desktop: Desktop::new(),
             backend_alive: Arc::new(AtomicBool::new(false)),
             ai_model_name: configured_model(),
@@ -2002,6 +2022,72 @@ impl VanguardOSApp {
             });
             ui.separator();
 
+            // 📈 Живые скорости из телеметрии (sysinfo в daemon'е оболочки —
+            // без IPC и без PowerShell на каждый тик). Снапшот берём по номеру
+            // тика daemon'а: одна точка графика за тик (500 мс), а не за кадр.
+            let mut rx_now = 0u64;
+            let mut tx_now = 0u64;
+            if let Ok(metrics) = self.metrics_link.lock() {
+                rx_now = metrics.net_rates.iter().map(|r| r.rx_bps).sum();
+                tx_now = metrics.net_rates.iter().map(|r| r.tx_bps).sum();
+                if metrics.tick != self.net_hist_tick {
+                    self.net_hist_tick = metrics.tick;
+                    self.net_rates = metrics.net_rates.clone();
+                    self.net_hist.push_back((rx_now as f64, tx_now as f64));
+                    // Хвост ~90 с при тике 500 мс: хватает увидеть всплеск,
+                    // не раздувая память на бесконечном приёме.
+                    while self.net_hist.len() > 180 {
+                        self.net_hist.pop_front();
+                    }
+                }
+            }
+
+            // — График RX/TX: тот же painter-стиль, что CPU в Мониторе (egui
+            //   0.28 без egui::plot). Две линии на одной панели; шкала — по
+            //   пику хвоста с полом в 64 КБ/с, иначе «тишина» дёргала бы
+            //   линию от каждого фонового пакета.
+            ui.label(egui::RichText::new("TRAFFIC RX/TX").monospace().size(11.0));
+            let w = ui.available_width();
+            let rect = ui.allocate_space(egui::vec2(w, 110.0)).1;
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(24, 24, 28));
+            painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 50, 56)));
+            let peak = self
+                .net_hist
+                .iter()
+                .fold(0.0f64, |m, (rx, tx)| m.max(*rx).max(*tx))
+                .max(64.0 * 1024.0);
+            if self.net_hist.len() > 1 {
+                let scale = ((rect.height() - 30.0).max(20.0)) / peak as f32;
+                let plot_bottom = rect.max.y - 16.0;
+                let steps = (self.net_hist.len() - 1).max(1) as f32;
+                let step_x = (w - 24.0) / steps;
+                // Индекс 0 = RX (зелёная, как «скачивание»), 1 = TX (синяя).
+                for (idx, col) in [
+                    (0usize, egui::Color32::from_rgb(80, 220, 120)),
+                    (1usize, egui::Color32::from_rgb(90, 160, 255)),
+                ] {
+                    let line = egui::Stroke::new(2.0_f32, col);
+                    for i in 0..self.net_hist.len() - 1 {
+                        let v1 = if idx == 0 { self.net_hist[i].0 } else { self.net_hist[i].1 };
+                        let v2 = if idx == 0 { self.net_hist[i + 1].0 } else { self.net_hist[i + 1].1 };
+                        let x1 = rect.min.x + 12.0 + (i as f32 * step_x);
+                        let y1 = plot_bottom - (v1 as f32 * scale);
+                        let x2 = rect.min.x + 12.0 + ((i + 1) as f32 * step_x);
+                        let y2 = plot_bottom - (v2 as f32 * scale);
+                        painter.line_segment([egui::pos2(x1, y1), egui::pos2(x2, y2)], line);
+                    }
+                }
+            }
+            painter.text(
+                egui::pos2(rect.min.x + 12.0, rect.max.y - 8.0),
+                egui::Align2::LEFT_CENTER,
+                format!("RX {}   TX {}   PEAK {}", fmt_bps(rx_now), fmt_bps(tx_now), fmt_bps(peak as u64)),
+                egui::FontId::monospace(9.0),
+                egui::Color32::from_rgb(130, 130, 135),
+            );
+            ui.separator();
+
             if self.nets.is_empty() {
                 ui.colored_label(
                     dim,
@@ -2038,6 +2124,14 @@ impl VanguardOSApp {
                             ui.colored_label(color, &a.status);
                             ui.label(egui::RichText::new(&a.name).strong().size(12.0));
                             ui.colored_label(dim, &a.speed);
+                            // ↓/↑ из телеметрии: имя sysinfo матчится с именем
+                            // Get-NetAdapter регистронезависимо; не совпало —
+                            // просто не показываем (пустая строка честнее лжи).
+                            // Цвета те же, что линий на графике.
+                            if let Some(r) = self.net_rates.iter().find(|r| r.name.eq_ignore_ascii_case(&a.name)) {
+                                ui.colored_label(egui::Color32::from_rgb(80, 220, 120), format!("↓{}", fmt_bps(r.rx_bps)));
+                                ui.colored_label(egui::Color32::from_rgb(90, 160, 255), format!("↑{}", fmt_bps(r.tx_bps)));
+                            }
                         });
                         if !a.desc.is_empty() {
                             ui.colored_label(egui::Color32::from_rgb(120, 120, 130), &a.desc);
