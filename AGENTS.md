@@ -103,8 +103,9 @@ only the *file layout* changed, and `vanguard_core.exe` still exists for `vg cor
     one line and decides by file content, not by the stream. Second half of the same trap:
     `Write-Output` inside a function lands in the success stream and is swallowed by
     `$ok = Invoke-Cargo ...` — progress lines must be `Write-Host`.
-- `cargo check` — the only fast verification. There are no tests, no lint/fmt/typecheck config,
-  no CI, no codegen. `cargo test` finds nothing.
+- `cargo check` — the only fast verification. There is no lint/fmt/typecheck config, no CI, no
+  codegen. `cargo test --lib` runs the **first tests in the project** — the formula engine's
+  16 unit tests (`src/core/formula.rs`, plus 1 ignored slow one); nothing else has tests yet.
   - **On Windows, `cargo check 2>&1` from PowerShell exits with code 1 even on success**: `2>&1`
     merges cargo's (empty) stderr into the PowerShell error stream, and PS 5.1's
     `NativeCommandError` then sets `$LASTEXITCODE = 1`. The tell is the line
@@ -152,7 +153,8 @@ time is the **number of round trips**, so the rules below are about calls, not s
 | commit through `vg publish -m <msg> -- <paths>` | gate + `git add` + `git commit` in **one** call; the gate runs first, so an unbuildable tree cannot be committed |
 | no prose between steps of one task | intermediate reports are tokens, and tokens are the thing that is actually slow |
 
-`cargo check --all-targets` is the only verification (`cargo test` finds nothing), so the
+`cargo check --all-targets` is the only verification of the GUI/wire (`cargo test --lib` covers
+the formula engine only), so the
 fastest correct loop is: edit → `vg check` → `vg publish`.
 
 ### Installed tooling — gh 2.102.0, jq 1.8.2, hyperfine 2.0.0 (2026-10-20)
@@ -833,9 +835,10 @@ AI-генерацию C# **не добавляли**: `CreateScript` по-пре
   найдена». В `Win32_NetworkAdapter` TP-Link USB и «Microsoft Wi-Fi Direct Virtual Adapter» ×2
   значатся пустыми призраками (PNPDeviceID пуст) — им верить нельзя, они и создали в прошлый
   раз ложное впечатление, что Wi-Fi есть.
-- Сетка «Пуска» с 12 окнами не ломается: было 3 ряда плиток + ряд браузера = 4, стало 12
-  плиток = 3 ряда + браузер = 4 (`GRID_ROWS=3`, `rest` saturating — строка меньше трёх уже
-  не бывает, а запас есть).
+- Сетка «Пуска» с 13 окнами не ломается: было 12 плиток = 3 ряда + браузер = 4, стало 13 =
+  4 ряда + браузер = 5 (`GRID_ROWS=5`, `rest` saturating — строка меньше пяти уже не бывает,
+  а запас есть; высота списка «Все приложения» считается от того же `GRID_ROWS`, так что
+  поисковая высота всегда равна высоте пин-сетки).
 
 **Графики трафика (2026-10-25, коммит `f5afde3`).** Телеметрия (`core/telemetry.rs`)
 расширена: daemon держит sysinfo `Networks` (IP Helper API, микросекунды на тик, без
@@ -909,6 +912,60 @@ everything else gets `https://`; and a **`socket.gaierror` maps to a readable Ru
 («хост «X» не найден») instead of the raw `[Errno 11001] getaddrinfo failed`, since a typo or a
 non-domain in the address bar is the common case. The host shown comes from the **pre-normalized**
 URL — after `normalize_url` a Cyrillic host is punycode (`xn--…`).
+
+## «Кофис» — окно «Таблица» (added 2026-10-25, коммит `3c45a63`)
+
+Замена Excel на Rust, этап 1 из трёх («Таблица» / «Документ» / «Презентация» — каждое
+отдельным коммитом).
+Читает и пишет настоящие `.xlsx` (calamine + rust_xlsxwriter) и `.csv` (свой RFC4180-парсер);
+сетка с формулами — движок `src/core/formula.rs` (lib) с **первыми юнит-тестами проекта**:
+`cargo test --lib` = 16 passed / 1 ignored.
+
+| piece | where | behavior |
+|---|---|---|
+| движок формул | `src/core/formula.rs` | `Sheet::{new,set,raw,value,cells}`, ленивая пересчётная кэш; `classify` → `CellInput::{Formula,Number,Text,Empty}`; `col_name`/`cell_name`; русские ошибки `EvalError::as_str` |
+| окно | `src/app/sheets.rs` (дочерний модуль `app`) | `Sheets` (лист, выделение, бар формулы, путь, статус), `sheets_ui`/`sheets_keys`, файловый блок; `impl VanguardOSApp::draw_sheets_window` |
+| регистрация | `src/ui_window.rs` | `WindowId::Sheets` во всех 8 местах, глиф `▤`, 880×640 |
+| стол | `src/desktop.rs` | иконка после «Файлов», hint «Кофис: таблица с формулами, CSV и XLSX»; `GRID_ROWS` 3→5 (13 окон = 4 ряда + браузер = 5) |
+| зависимости | `Cargo.toml` | `calamine` (чтение xlsx), `rust_xlsxwriter` (запись), `egui_extras` (TableBuilder), `encoding_rs` (cp1251/BOM) |
+
+Геометрия: `MIN_COLS=12` (A..L: 46+12·64=814 влезает в 880 без h-scroll), `MAX_COLS=64`,
+`MAX_ROWS=5000`, `COL_W=64`, `HDR_W=46`, `ROW_H=22`, `HDR_H=24`, лимит файла 8 МиБ.
+`cols` растёт при загрузке (clamp MIN..MAX), строки виртуализированы `body.rows`.
+
+**Клавиши и фокус** (всё задокументировано в шапке `sheets.rs`, коротко):
+
+- `sheets_keys` гейтится на `!ctx.wants_keyboard_input()` **и** курсор над окном (у egui нет
+  «активного окна»); Enter **не** обрабатывается — его ещё в начале `update()` перехватывает
+  хоткей стола (фокус терминала), а в баре Enter снимает сам TextEdit → коммит+вниз,
+  Tab → коммит+вправо, Esc → отмена.
+- Фокус/курсор бара запрашиваются **после** show() TextEdit (`load_state`/`store` паттерном
+  `walk_history`, id ровно `egui::Id::new("sheets_bar")`) — иначе double-insert в том же кадре.
+- Клик по ячейке ловится **Response'ом `row.col()`** (таблица `sense(click)`); свой `interact`
+  внутри ячейки не создаём — порядок регистрации решал бы арбитраж hover/click. Клик явно
+  зовёт `memory.stop_text_input()` — по некликабельному виджету фокус egui сам не снимает.
+- `draw_sheets_window` в `update()` строго **после** `draw_terminal_window` — иначе
+  `focus_input_pending` терминала применился бы после проверки клавиш сетки.
+
+**Файлы синхронно из оболочки** — задокументированное отклонение от паттерна «Файлы»: крейты
+живут в этом процессе, IPC тут только лишний круг; читается только по клику (не каждый кадр),
+лимит 8 МиБ.
+
+**Чтение/запись:**
+
+- calamine: `Range::cells()` даёт координаты **относительно** start() диапазона — абсолют =
+  `start()` каждого диапазона отдельно (значения и формулы — диапазоны разного размера,
+  сравнивать их старты нельзя); формулы приходят **без `=`** → prepend; `Data::Empty` → "", ошибки
+  и даты → `Display` (`other.to_string()`), `Float` → `fmt_num`.
+- CSV: sniff `;`/`,`/`таб` с приоритетом `;` (русский Excel); декод BOM UTF-8/UTF-16LE/BE →
+  UTF-8 → cp1251 (`encoding_rs`); сохранение — только фактический прямоугольник `used_rect()`,
+  UTF-8 BOM, CRLF, `;`, кавычки экранируются; **значения, не формулы** — как «CSV» в самом Excel.
+- XLSX: `classify` → `write_formula`/`write_number`/`write_string`; `excel_formula()` переводит
+  `;`→`,` вне кавычек (в файле Excel хранит запятую). **Ловушка rust_xlsxwriter**: `RowNum = u32`,
+  `ColNum = u16` — типы асимметричны; `String` в `write_formula` не заходит, нужен
+  `Formula::new(...)`.
+- Известное упрощение модели (в док-строке `sheets.rs`): текстовые ячейки, похожие на числа,
+  при загрузке становятся числами; даты — текстом. Честное упрощение, не баг.
 
 ## Self-finetune loop — Neural Trainer window (added 2026-10-12)
 
