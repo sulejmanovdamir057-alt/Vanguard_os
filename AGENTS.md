@@ -622,13 +622,14 @@ tier owns `VanguardShell::term_cwd` (per-shell string, `~` when unset) and `term
 |---|---|---|
 | manifest | `apps/<id>/app.json` | `AppManifest { id, name, entry, icon, version, desc }` — installed-state lives in the same file |
 | catalogue | `store/<id>/` (tracked) | install = recursive `copy_dir` store→apps; occupied target **refused**; uninstall = `remove_dir_all`, two-click GUI confirm |
-| launch | `apps::launch_app` | entry by extension (py/bat/cmd/ps1/exe), detached spawn, returns the PID for the toast; `.cs`/`.csproj`/`.go` сюда не входят — их компиляция идёт в ядре, см. ниже |
+| launch | `apps::launch_app` | entry by extension (py/bat/cmd/ps1/exe), detached spawn, returns the PID for the toast; `.cs`/`.csproj`/`.go`/`.java`/`.jar` сюда не входят — их компиляция идёт в ядре, см. ниже |
 | guard | `apps::check_id` | rejects `..`/separators/drive-colon — a manifest id becomes a path component |
 
-`apps/` is git-ignored: a fresh checkout shows «Установленные (0)» and the four samples in
+`apps/` is git-ignored: a fresh checkout shows «Установленные (0)» and the samples in
 «Магазин» (`store/hello`, `store/clock` — Tkinter, so `python` must be on PATH; `store/hello_cs`
 — WinForms на C#, собирается csc'ом при первом запуске; `store/hello_go` — консольный Go,
-собирается `go build` при первом запуске). Everything
+собирается `go build` при первом запуске; `store/hello_java` — Swing на Java, javac при первом
+запуске; `store/http_go`/`scan_go`/`internet_go` — сетевые Go-примеры). Everything
 goes through `app.rs::launch_installed_app` (Start-menu `DesktopIntent::LaunchApp`, the
 «Все приложения» list, the «Запустить» button); `open_target` falls back to an app lookup, so
 `start hello` works from the terminal too. The «Приложения» window (`WindowId::Apps`, 540×460)
@@ -725,6 +726,35 @@ AI-генерацию C# **не добавляли**: `CreateScript` по-пре
 Пример — `store/hello_go` (иконка ●): печатает три строки и засыпает на 10 секунд — stdin
 закрыт (`Stdio::null`), Enter в консоли процесса не работает, таймер честнее. AI-генерацию Go
 **не добавляли** — та же причина, что и у C#: `CreateScript` по-прежнему python/rust/bash.
+
+### Java-приложения (added 2026-10-25)
+
+**Вход `.java`/`.jar`.** `apps::is_java()` → `Request::RunJavaApp { dir, entry }` → ядро
+`java_build_and_run` — зеркало Go-контура (`app_src` → собрать → отдельный процесс). `.jar` не
+собирается вовсе: `java -jar <файл>` сразу (готовый артефакт, проверен только guard'ами —
+живого jar-образца нет). AI-генерацию Java, как и C#/Go, **не добавляли**.
+
+Компиляция (`core.rs::java_build`) — `javac -encoding UTF-8 -d %TEMP%\vanguard_java_<папка>_<имя>
+<файл>`; каталог классов перед сборкой вычищается (`remove_dir_all` — иначе переименованный
+класс прошлой версии лежал бы в classpath молча). Ловушки:
+
+- **нужен JDK, не JRE** — в JRE нет javac; `jdk_tool()` (кандидаты: PATH → `JAVA_HOME\bin` →
+  Oracle javapath → `Program Files\Java\*\bin` → `%USERPROFILE%\.jdks\*\bin` под IntelliJ)
+  ищет и `java.exe`/`javaw.exe`, и `javac.exe`, JRE отсекается сам отсутствием javac;
+- `-encoding UTF-8` обязателен на JDK < 18 (дефолт — codepage системы, RU = cp1251); на 18+
+  (JEP 400) уже UTF-8, но флаг безвреден — та же ловушка кодировки, что `/codepage:65001` у csc;
+- **имя файла = имя public class** (правило Java): после сборки проверяется наличие
+  `<stem>.class` — файл с `package` ушёл бы в подкаталог, и ошибка вместо молчаливого
+  зависшего запуска;
+- запуск через **`javaw.exe`** (fallback `java.exe`): stdout/stderr в `Stdio::null`, пустая
+  консоль `java.exe` рядом с GUI — только шум;
+- JVM стартует ~0.5–1 с → запрос идёт в ядро под `bg_tasks`, как C#/Go; PID строкой, ошибки —
+  хвост javac.
+
+Пример — `store/hello_java` (◈): Swing-окно с кнопкой «Закрыть» (`System.exit` — иначе JVM
+осиротеет: EDT живёт сам по себе после закрытия фрейма), GUI поднимается на EDT через
+`SwingUtilities.invokeLater`. Замер живьём 2026-10-25: `Main.class` в `%TEMP%`, процесс javaw
+жив, PID возвращён.
 
 Образцы в `store/` (2026-10-25, только stdlib, без go.mod, `go vet` чистый):
 
