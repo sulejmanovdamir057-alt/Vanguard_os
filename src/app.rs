@@ -473,6 +473,10 @@ pub struct VanguardOSApp {
     /// Приём ответа на вкл/выкл адаптера (SetAdapter): отдельный канал от
     /// опроса — действие может ждать UAC, пока опрос уже готов ответить.
     net_act_pending: Option<Receiver<Result<String, String>>>,
+    /// Диагностика (ping/tracert/nslookup): панель с последним результатом
+    /// и приём её фонового прогона.
+    net_diag_text: String,
+    net_diag_pending: Option<Receiver<Result<String, String>>>,
     // 🌍 Индикатор интернета в трее: обновляет фоновый TCP-пробник из new().
     net_online: Arc<AtomicBool>,
     // 📈 Живые скорости сети из телеметрии оболочки: снапшот `net_rates` по
@@ -631,6 +635,8 @@ impl VanguardOSApp {
             net_status: String::new(),
             net_pending: None,
             net_act_pending: None,
+            net_diag_text: String::new(),
+            net_diag_pending: None,
             net_online: Arc::new(AtomicBool::new(false)),
             net_rates: Vec::new(),
             net_hist: VecDeque::new(),
@@ -2011,6 +2017,7 @@ impl VanguardOSApp {
     fn draw_networks_window(&mut self, ctx: &egui::Context) {
         let mut want_call = false;
         let mut want_act: Option<(String, bool)> = None;
+        let mut want_diag: Option<(&'static str, String)> = None;
         self.windows.networks.show(ctx, |ui| {
             let dim = egui::Color32::from_rgb(85, 85, 85);
             if self.net_status.is_empty() && self.net_pending.is_none() {
@@ -2179,6 +2186,52 @@ impl VanguardOSApp {
                     }
                 });
 
+            // ── Диагностика: реальные инструменты Windows, без повышенных
+            //    прав. Шлюз — по эвристике «Up + есть шлюз + есть DNS» (на
+            //    обычной машине это и есть маршрут по умолчанию; честнее был
+            //    бы Find-NetRoute, но он добавил бы вызов PowerShell в каждый
+            //    опрос), запасной вариант — просто «Up + шлюз».
+            ui.separator();
+            ui.horizontal(|ui| {
+                let busy = self.net_diag_pending.is_some();
+                let gw = self
+                    .nets
+                    .iter()
+                    .find(|a| !a.gw.is_empty() && a.status.eq_ignore_ascii_case("Up") && !a.dns.is_empty())
+                    .or_else(|| self.nets.iter().find(|a| !a.gw.is_empty() && a.status.eq_ignore_ascii_case("Up")))
+                    // В поле gw может быть несколько адресов через запятую —
+                    // инструменту нужен один, берём первый.
+                    .map(|a| a.gw.split(',').next().unwrap_or("").trim().to_string())
+                    .filter(|g| !g.is_empty());
+                if ui.add_enabled(busy || gw.is_some(), egui::Button::new("Ping шлюза")).clicked() {
+                    if let Some(g) = &gw {
+                        want_diag = Some(("ping", g.clone()));
+                    }
+                }
+                if ui.add_enabled(busy, egui::Button::new("Ping 1.1.1.1")).clicked() {
+                    want_diag = Some(("ping", String::from("1.1.1.1")));
+                }
+                if ui.add_enabled(busy || gw.is_some(), egui::Button::new("Tracert шлюза")).clicked() {
+                    if let Some(g) = &gw {
+                        want_diag = Some(("tracert", g.clone()));
+                    }
+                }
+                if ui.add_enabled(busy, egui::Button::new("DNS")).clicked() {
+                    want_diag = Some(("nslookup", String::from("github.com")));
+                }
+            });
+            if !self.net_diag_text.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.net_diag_text)
+                            .monospace()
+                            .size(10.0)
+                            .color(egui::Color32::from_rgb(160, 160, 170)),
+                    )
+                    .wrap(),
+                );
+            }
+
             // ── Wi-Fi-эфир ──
             ui.separator();
             ui.label(
@@ -2218,6 +2271,9 @@ impl VanguardOSApp {
         // метод всего self (тот же приём, что want_call).
         if let Some((name, enable)) = want_act {
             self.net_act(name, enable);
+        }
+        if let Some((kind, target)) = want_diag {
+            self.net_diag(kind, target);
         }
     }
 
@@ -2282,13 +2338,14 @@ impl VanguardOSApp {
         });
     }
 
-    /// Ответы сети: два независимых канала — опрос [`Request::NetStatus`] и
-    /// действие [`Request::SetAdapter`] — оба дренируются безусловно
-    /// (принцип fs_drain: ответ обязан дочитаться, иначе bg_tasks залипнет,
-    /// а repaint-гард будет крутить кадры впустую).
+    /// Ответы сети: три независимых канала — опрос [`Request::NetStatus`],
+    /// действие [`Request::SetAdapter`] и диагностика (ping/tracert/nslookup) —
+    /// все дренируются безусловно (принцип fs_drain: ответ обязан дочитаться,
+    /// иначе bg_tasks залипнет, а repaint-гард будет крутить кадры впустую).
     fn net_drain(&mut self) {
         self.net_drain_status();
         self.net_drain_act();
+        self.net_drain_diag();
     }
 
     /// Чтение ответа опроса сети: снимает задачу и подводит bg_tasks к нулю.
@@ -2327,6 +2384,91 @@ impl VanguardOSApp {
         self.net_act_pending = None;
         self.shell.bg_tasks.fetch_sub(1, Ordering::SeqCst);
         self.net_status = match payload {
+            Ok(t) => t,
+            Err(e) => format!("Ошибка: {}", e),
+        };
+    }
+
+    /// Диагностика сети (ping/tracert/nslookup): реальные инструменты Windows,
+    /// **локально из шелла** — без IPC, прецедент `term_run_tool` в shell.rs.
+    /// Инструментам не нужны права, поэтому идём через `cmd /C`, а не через ядро.
+    ///
+    /// Две ловушки, обе обойдены здесь:
+    /// - русская Windows пишет вывод cp866 → `from_utf8_lossy` дал бы мусор в
+    ///   окне; чинится обёрткой `chcp 65001 >nul & …` (cp866 же стоит в
+    ///   терминале — там lossy-мусор терпим, в окне нет);
+    /// - цель подставляется в командную строку → жёсткий charset-белый список
+    ///   (адрес/домен/шлюз целиком из него состоит), инъекция невозможна.
+    /// Флаги зашиты (`-n 4 -w 1000`, `tracert -d -w 1000 -h 8`) — это и есть
+    /// ограничение аргументов; статус процесса не проверяем: таймаут ping —
+    /// тоже валидный результат («100% потерь» честнее «ошибки запуска»).
+    fn net_diag(&mut self, kind: &'static str, target: String) {
+        if self.net_diag_pending.is_some() {
+            self.net_diag_text = String::from("Предыдущая диагностика ещё идёт…");
+            return;
+        }
+        let ok_target = !target.is_empty()
+            && target.len() <= 200
+            && target.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'));
+        if !ok_target {
+            self.net_diag_text = format!("Кривая цель: «{}»", target);
+            return;
+        }
+        let line = match kind {
+            "ping" => format!("ping -n 4 -w 1000 {}", target),
+            "tracert" => format!("tracert -d -w 1000 -h 8 {}", target),
+            _ => format!("nslookup {}", target),
+        };
+        self.net_diag_text = format!("{} — выполняется…", line);
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        self.net_diag_pending = Some(rx);
+        self.shell.bg_tasks.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let payload: Result<String, String> = (|| {
+                // chcp 65001 — до инструмента; `>nul` прячет его собственный
+                // эхо, иначе в хвосте окажется «Current code page: 65001».
+                let wrapped = format!("chcp 65001 >nul & {}", line);
+                let out = std::process::Command::new("cmd")
+                    .args(["/C", &wrapped])
+                    .output()
+                    .map_err(|e| format!("не удалось запустить: {}", e))?;
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if text.trim().is_empty() && !err.is_empty() {
+                    text = err;
+                }
+                // Хвост 24 непустых строки: tracert на длинной трассе длиннее
+                // окна, а первые строки — обычно просто заголовок инструмента.
+                let tail: Vec<&str> = text
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty())
+                    .rev()
+                    .take(24)
+                    .collect();
+                let mut out = String::new();
+                for l in tail.iter().rev() {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Ok(out.trim_end().to_string())
+            })();
+            let _ = tx.send(payload);
+            // fetch_sub намеренно не здесь — дренирует update(), как у fs_spawn.
+        });
+    }
+
+    /// Ответ диагностики: снимает задачу и кладёт текст в панель окна.
+    fn net_drain_diag(&mut self) {
+        let Some(rx) = &self.net_diag_pending else { return; };
+        let payload = match rx.try_recv() {
+            Ok(p) => p,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(String::from("поток диагностики оборвался")),
+        };
+        self.net_diag_pending = None;
+        self.shell.bg_tasks.fetch_sub(1, Ordering::SeqCst);
+        self.net_diag_text = match payload {
             Ok(t) => t,
             Err(e) => format!("Ошибка: {}", e),
         };

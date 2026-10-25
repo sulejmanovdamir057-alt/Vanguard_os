@@ -330,9 +330,10 @@ impl VanguardWindows {
             monitor: VanguardWindow::new("System Monitor", 480.0, 380.0),
             // Дерево классов + статусы драйверов: шире монитора не нужно.
             devices: VanguardWindow::new("Device Manager", 520.0, 420.0),
-            // Адаптеры + адреса одной строкой и Wi-Fi-эфир: шире «Устройств»
-            // — у каждой строки ещё и IPv4/шлюз/DNS под именем.
-            networks: VanguardWindow::new("Network & Internet", 560.0, 440.0),
+            // Адаптеры + адреса одной строкой, живой график RX/TX и кнопки
+            // диагностики (ping/tracert без прав) + Wi-Fi-эфир: выше «Устройств»,
+            // но влезает — список адаптеров внутри ScrollArea.
+            networks: VanguardWindow::new("Network & Internet", 560.0, 560.0),
             notes: VanguardWindow::new("Vanguard Notes", 400.0, 350.0),
             matrix: VanguardWindow::new("SysMatrix Stream", 300.0, 400.0),
             cleaner: VanguardWindow::new("Core Cleaner v1.1", 400.0, 250.0),
