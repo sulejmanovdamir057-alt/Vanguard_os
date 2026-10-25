@@ -1,0 +1,8 @@
+{
+  "id": "internet_go",
+  "name": "Интернет через Go",
+  "entry": "main.go",
+  "icon": "◍",
+  "version": "1.0",
+  "desc": "HTTP-клиент наружу: Cloudflare 1.1.1.1 по голому IP (без DNS), generate_204, DNS-резолв, публичный IP. Разводит «нет интернета» и «не работает DNS»"
+}
