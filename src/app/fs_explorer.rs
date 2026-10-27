@@ -130,6 +130,13 @@ pub(super) struct FsExplorer {
     addr: String,
     /// Куда ведёт «←»: предыдущие каталоги, самый старый в конце.
     hist: Vec<String>,
+    /// Куда ведёт «→»: снятые «назадом» шаги, самый свежий в конце.
+    ///
+    /// Как в Windows: любое **новое** движение (кроме самих ←/→) стирает этот
+    /// стек — вперёд некуда, если человек пошёл в другую сторону. Логика
+    /// стеков вынесена в [`hist_back`]/[`hist_forward`]/[`hist_push`] — чистые
+    /// функции, они же гоняются юнит-тестами без IPC.
+    fwd: Vec<String>,
     /// Стрелки ↑/↓ перенесли выделение — следующая отрисовка должна
     /// доскроллить новую строку в кадр (`Response::scroll_to_me`). Флаг, а не
     /// мгновенное действие: прямо в цикле нет реакции на строку, которую ищем.
@@ -180,6 +187,7 @@ impl FsExplorer {
             hidden: 0,
             addr: String::new(),
             hist: Vec::new(),
+            fwd: Vec::new(),
             scroll_to_sel: false,
             busy: false,
             pending: None,
@@ -416,6 +424,38 @@ fn fs_crumbs(path: &str) -> Vec<(String, String)> {
 
 // ─── Действия над каталогом ────────────────────────────────────────────────
 
+/// Сколько шагов истории держим: как у браузеров, бесконечная история —
+/// память на пустом месте (каталоги-то копятся, а не живут в кэше).
+const HIST_MAX: usize = 64;
+
+/// Новое движение: история растёт, «вперёд» обнуляется — как в Windows:
+/// после перехода по крошке стрелка → гаснет, возвращаться некуда.
+///
+/// Чистая функция без IPC — ради юнит-тестов (см. модуль тестов внизу).
+fn hist_push(hist: &mut Vec<String>, fwd: &mut Vec<String>, path: &str) {
+    hist.push(path.to_string());
+    if hist.len() > HIST_MAX {
+        hist.remove(0);
+    }
+    fwd.clear();
+}
+
+/// Шаг «назад»: снимает целевый путь из истории и запоминает, откуда ушли.
+/// `None` — истории нет, нажимать нечего (кнопка при этом и так выключена).
+fn hist_back(hist: &mut Vec<String>, fwd: &mut Vec<String>, path: &str) -> Option<String> {
+    let prev = hist.pop()?;
+    fwd.push(path.to_string());
+    Some(prev)
+}
+
+/// Шаг «вперёд»: зеркало [`hist_back`] — снимает из «вперёд» и кладёт текущий
+/// путь в историю, чтобы ← снова вёл назад.
+fn hist_forward(hist: &mut Vec<String>, fwd: &mut Vec<String>, path: &str) -> Option<String> {
+    let next = fwd.pop()?;
+    hist.push(path.to_string());
+    Some(next)
+}
+
 /// Переход в каталог: пишет историю и уходит в ядро.
 ///
 /// `fs.path` при этом НЕ трогаем — его обновит ответ [`FsReply::List`], и
@@ -424,10 +464,7 @@ fn fs_navigate(fs: &mut FsExplorer, path: &str) {
     if !fs_leave(fs) || fs.path == path {
         return;
     }
-    fs.hist.push(fs.path.clone());
-    if fs.hist.len() > 64 {
-        fs.hist.remove(0);
-    }
+    hist_push(&mut fs.hist, &mut fs.fwd, &fs.path);
     fs.sel = None;
     fs.confirm = None;
     fs_spawn(fs, Request::FsList { path: path.to_string() }, FsKind::Listing);
@@ -440,17 +477,33 @@ fn fs_reload(fs: &mut FsExplorer) {
     fs_spawn(fs, Request::FsList { path }, FsKind::Listing);
 }
 
-/// Назад по истории.
+/// Назад по истории: текущий каталог уходит в стек «вперёд», чтобы → мог
+/// вернуть его обратно.
 fn fs_back(fs: &mut FsExplorer) {
-    if !fs_leave(fs) {
+    if fs.hist.is_empty() || !fs_leave(fs) {
         return;
     }
-    let prev = fs.hist.pop();
-    if let Some(p) = prev {
-        fs.sel = None;
-        fs.confirm = None;
-        fs_spawn(fs, Request::FsList { path: p }, FsKind::Listing);
+    let prev = match hist_back(&mut fs.hist, &mut fs.fwd, &fs.path) {
+        Some(p) => p,
+        None => return,
+    };
+    fs.sel = None;
+    fs.confirm = None;
+    fs_spawn(fs, Request::FsList { path: prev }, FsKind::Listing);
+}
+
+/// Вперёд по стеку [`FsExplorer::fwd`] — зеркало [`fs_back`].
+fn fs_forward(fs: &mut FsExplorer) {
+    if fs.fwd.is_empty() || !fs_leave(fs) {
+        return;
     }
+    let next = match hist_forward(&mut fs.hist, &mut fs.fwd, &fs.path) {
+        Some(p) => p,
+        None => return,
+    };
+    fs.sel = None;
+    fs.confirm = None;
+    fs_spawn(fs, Request::FsList { path: next }, FsKind::Listing);
 }
 
 /// Вверх на каталог.
@@ -611,6 +664,25 @@ fn fs_counts(fs: &FsExplorer) -> String {
     } else {
         format!("{} объектов", fs.view.len())
     }
+}
+
+/// Что выбрано — для статусной строки, как в «Проводнике» («1 элемент выбрано,
+/// 4.5 КБ»). `None`, если выделения нет или его уже нет в показанном списке
+/// (после смены каталога выделение чистится, так что «призрака» не бывает —
+/// но и на чужое имя статус не врёт).
+///
+/// Чистая функция (без рендера и IPC) — гоняется юнит-тестами.
+fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
+    let name = fs.sel.as_deref()?;
+    let e = fs.view.iter().find(|e| e.name == name)?;
+    let detail = if e.is_drive() {
+        format!("{} · свободно {} из {}", e.drive_kind(), fs_bytes(e.free), fs_bytes(e.total))
+    } else if e.is_dir {
+        String::from("папка")
+    } else {
+        fs_bytes(e.size)
+    };
+    Some(format!("«{}» — {}", name, detail))
 }
 
 // ─── Клавиши окна ───────────────────────────────────────────────────────────
@@ -830,6 +902,7 @@ fn fs_btn_create(
 /// Строка пути: «←», хлебные крошки, ⟳ и подсказка справа.
 fn fs_row_path(ui: &mut egui::Ui, fs: &mut FsExplorer) {
     let mut back = false;
+    let mut forward = false;
     let mut up = false;
     let mut reload = false;
     let mut go: Option<String> = None;
@@ -843,6 +916,15 @@ fn fs_row_path(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                 .clicked()
             {
                 back = true;
+            }
+            // → — возврат с «назада», гаснет при любом новом движении
+            // (`hist_push` чистит стек), как в «Проводнике».
+            if ui
+                .add_enabled(!fs.busy && !fs.fwd.is_empty(), egui::Button::new("→"))
+                .on_hover_text("Вперёд")
+                .clicked()
+            {
+                forward = true;
             }
             // ↑ — как в «Проводнике Windows»: отдельная кнопка, а не только
             // клик по родительской крошке (та ведёт на конкретный сегмент пути).
@@ -903,6 +985,8 @@ fn fs_row_path(ui: &mut egui::Ui, fs: &mut FsExplorer) {
     );
     if back {
         fs_back(fs);
+    } else if forward {
+        fs_forward(fs);
     } else if up {
         fs_up(fs);
     } else if reload {
@@ -1423,6 +1507,55 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             let full = fs_pretty(Path::new(&fs_join(&fs.path, &name)));
                             fs.ask_ai = Some(format!("Расскажи про {}", full));
                         }
+
+                        // Пустое место списка — «Проводник» и тут говорит:
+                        // левый клик снимает выделение, правый открывает меню
+                        // без пункта объекта. Прямоугольник — остаток панели,
+                        // минимум одна строка: когда записей больше, чем
+                        // влезает, это хвостовая пустая строка в конце
+                        // прокрутки (без неё список обрывался бы ровно на
+                        // последней записи).
+                        let fill_h =
+                            (PANE_H - HEADER_H - LIST_ROW_H * fs.view.len() as f32).max(LIST_ROW_H);
+                        let (_, fill) =
+                            ui.allocate_exact_size(egui::vec2(w, fill_h), egui::Sense::click());
+                        if fill.clicked() {
+                            // Смена выделения снимает метку удаления — та же
+                            // правило, что и в строках списка.
+                            fs.sel = None;
+                            fs.confirm = None;
+                        }
+                        let mut e_refresh = false;
+                        let mut e_up = false;
+                        let mut e_rebuild = false;
+                        fill.context_menu(|ui| {
+                            if ui.button("⟳ Обновить").clicked() {
+                                e_refresh = true;
+                            }
+                            if ui.button("↑ Вверх").clicked() {
+                                e_up = true;
+                            }
+                            ui.separator();
+                            if ui
+                                .checkbox(
+                                    &mut fs.show_hidden,
+                                    egui::RichText::new("Скрытые элементы").size(11.0),
+                                )
+                                .changed()
+                            {
+                                e_rebuild = true;
+                            }
+                        });
+                        if e_refresh {
+                            fs_reload(fs);
+                        } else if e_up {
+                            fs_up(fs);
+                        } else if e_rebuild {
+                            fs_rebuild_view(fs);
+                            let status = fs_counts(fs);
+                            fs.status = status;
+                            fs.failed = false;
+                        }
                     });
                 });
         },
@@ -1488,16 +1621,30 @@ fn fs_row_status(ui: &mut egui::Ui, fs: &mut FsExplorer) {
         } else {
             egui::Color32::from_rgb(0, 220, 90)
         };
-        let text = if fs.busy {
+        let mut text = if fs.busy {
             format!("⏳ {}", fs.status)
         } else {
             fs.status.clone()
         };
+        // Выделение добавляется **живьём**, а не в момент клика: статус хранит
+        // последнее событие ядра, а строка «что выбрано» должна меняться от
+        // одного щелчка. Во время полёта и ошибки не прибавляем — там важнее
+        // сам запрос/причина сбоя.
+        if !fs.busy && !fs.failed {
+            if let Some(info) = fs_sel_info(fs) {
+                text = format!("{} · выбрано {}", text, info);
+            }
+        }
         ui.colored_label(color, text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.colored_label(
-                egui::Color32::from_rgb(130, 130, 135),
-                "двойной клик — открыть · ПКМ — меню · F5 обновить · F2 имя · Del удалить · Esc снять · Enter в адресе — перейти",
+            // Кегль 10, а не дефолтный: слева теперь живёт ещё и «выбрано …»,
+            // и на 940 px обе подписи обязаны уместиться без наезда.
+            ui.label(
+                egui::RichText::new(
+                    "двойной клик — открыть · ПКМ — меню · F5 обновить · F2 имя · Del удалить · Enter — перейти",
+                )
+                .size(10.0)
+                .color(egui::Color32::from_rgb(130, 130, 135)),
             );
         });
     });
@@ -1721,6 +1868,82 @@ mod tests {
         fs_sel_move(&mut fs, -1);
         assert_eq!(fs.sel.as_deref(), Some("other.txt"));
         assert!(fs.confirm.is_none(), "смена выделения снимает метку");
+    }
+
+    /// Стеки «назад/вперёд»: ← кладёт текущий путь в `fwd`, → возвращает его
+    /// в историю, любое новое движение `fwd` стирает — как в Windows.
+    /// Чистая логика ([`hist_back`] и соседи), поэтому тесту не нужен сокет.
+    #[test]
+    fn history_back_forward_round_trip() {
+        let mut hist = vec![String::from("A"), String::from("B")];
+        let mut fwd: Vec<String> = Vec::new();
+
+        // Назад из C: цель — B, а C запоминается для →.
+        assert_eq!(hist_back(&mut hist, &mut fwd, "C").as_deref(), Some("B"));
+        assert_eq!(hist, vec!["A"]);
+        assert_eq!(fwd, vec!["C"]);
+
+        // Вперёд: снова в C, и ← теперь ведёт обратно на B.
+        assert_eq!(hist_forward(&mut hist, &mut fwd, "B").as_deref(), Some("C"));
+        assert_eq!(hist, vec!["A", "B"]);
+        assert!(fwd.is_empty());
+
+        // Новое движение гасит →: после перехода в D возвращаться некуда.
+        fwd.push(String::from("X"));
+        hist_push(&mut hist, &mut fwd, "D");
+        assert_eq!(hist, vec!["A", "B", "D"]);
+        assert!(fwd.is_empty());
+
+        // Пустые стеки — «нет перехода», а не паника.
+        let mut h = Vec::new();
+        let mut f = Vec::new();
+        assert!(hist_back(&mut h, &mut f, "Z").is_none());
+        assert!(hist_forward(&mut h, &mut f, "Z").is_none());
+    }
+
+    /// История ограничена [`HIST_MAX`]: старые шаги выпадают, новые копятся.
+    #[test]
+    fn history_is_capped() {
+        let mut hist = Vec::new();
+        let mut fwd = Vec::new();
+        for i in 0..(HIST_MAX + 5) {
+            hist_push(&mut hist, &mut fwd, &format!("p{}", i));
+        }
+        assert_eq!(hist.len(), HIST_MAX);
+        assert_eq!(hist[0], "p5", "выпали самые старые, остались последние");
+        assert_eq!(hist.last().unwrap(), &format!("p{}", HIST_MAX + 4));
+    }
+
+    /// Информация о выделении для статусной строки: файл — размер, папка —
+    /// «папка», диск — вид + свободно/всего; нет выделения или его уже нет в
+    /// показанном списке — `None`, статус не врёт.
+    #[test]
+    fn sel_info_describes_file_dir_and_drive() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        let drive = FsEntry {
+            name: String::from("C:\\"),
+            is_dir: true,
+            free: 1024 * 1024,
+            total: 4 * 1024 * 1024,
+            ..FsEntry::default()
+        };
+        fs.entries = vec![e("a.txt", false, 42, 0, 0), e("src", true, 0, 0, 0), drive];
+        fs_rebuild_view(&mut fs);
+
+        assert!(fs_sel_info(&fs).is_none(), "без выделения — ничего");
+
+        fs.sel = Some(String::from("a.txt"));
+        assert_eq!(fs_sel_info(&fs).as_deref(), Some("«a.txt» — 42 Б"));
+
+        fs.sel = Some(String::from("src"));
+        assert_eq!(fs_sel_info(&fs).as_deref(), Some("«src» — папка"));
+
+        fs.sel = Some(String::from("C:\\"));
+        let info = fs_sel_info(&fs).expect("диск в списке есть");
+        assert!(info.contains("свободно 1.0 МБ из 4.0 МБ"), "got: {}", info);
+
+        fs.sel = Some(String::from("нет_такого"));
+        assert!(fs_sel_info(&fs).is_none(), "чужое имя не выдаём за выделение");
     }
 
     /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.
