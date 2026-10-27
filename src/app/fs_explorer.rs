@@ -32,7 +32,8 @@
 //! - **адресная строка**: набранный путь уходит в ядро по Enter, синхронизируется
 //!   только с ответом (см. [`FsExplorer::addr`]); рядом — **поиск** по текущему
 //!   каталогу (чистый фильтр `view`, без IPC, Ctrl+F / ✕ / Escape — очистка);
-//! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓/Home/End —
+//! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓/Home/End,
+//!   Backspace (вверх), Alt+←/→ (история), Alt+D/F4 (адрес), Ctrl+F, Ctrl+C/X/V —
 //!   [`fs_keys`], [`fs_delete_key`], [`fs_sel_move`]; Delete, как и кнопка
 //!   «✕ Удалить», работает в два шага — песочницы больше нет;
 //! - **окно «Свойства»** (пункт меню и Alt+Enter): свой отдельный `egui::Window`
@@ -147,6 +148,10 @@ pub(super) struct FsExplorer {
     /// `fs_row_path`: фокус клампится только у уже созданного виджета, а
     /// `fs_keys` отрабатывает **до** отрисовки (см. `draw_fs_window`).
     focus_search: bool,
+    /// Alt+D / F4 попросили фокус в адресную строку (и выделить путь целиком,
+    /// как в «Проводнике»). Кламп — при отрисовке строки пути: виджета ещё нет
+    /// в момент чтения клавиш, тот же приём, что у `focus_search`.
+    focus_addr: bool,
     /// Что реально рисуем: `entries` после фильтра «скрытые» и сортировки.
     /// Пересобирается **не каждый кадр**, а только когда меняется вход (новый
     /// листинг, клик по шапке, чекбокс): сортировка сотен строк с
@@ -235,6 +240,7 @@ impl FsExplorer {
             sort_desc: false,
             query: String::new(),
             focus_search: false,
+            focus_addr: false,
             view: Vec::new(),
             hidden: 0,
             addr: String::new(),
@@ -841,7 +847,8 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 
 /// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
 /// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения,
-/// Home/End — на крайние строки, Ctrl+F — фокус в строку поиска,
+/// Home/End — на крайние строки, Backspace — вверх, Alt+←/→ — история,
+/// Ctrl+F — фокус в строку поиска, Alt+D/F4 — фокус в адрес,
 /// Ctrl+C/X/V — буфер обмена, Alt+Enter — свойства выделенного.
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
@@ -877,6 +884,10 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut clip_copy = false;
     let mut clip_cut = false;
     let mut clip_paste = false;
+    let mut bksp = false;
+    let mut hist_back = false;
+    let mut hist_fwd = false;
+    let mut addr_focus = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -886,6 +897,19 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
         home = i.consume_key(egui::Modifiers::NONE, egui::Key::Home);
         end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
+        // Backspace — «на уровень выше», как в «Проводнике» и браузерах.
+        // Гейт сверху (`!wants_keyboard_input`) не даёт съесть стирание
+        // символа в адресной строке или редакторе.
+        bksp = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+        // Alt+←/→ — история, как в браузерах; те же стеки, что у кнопок ←/→
+        // и крошек, поэтому поведение ничем не отличается от клика.
+        hist_back = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft);
+        hist_fwd = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight);
+        // Alt+D (проводник) и F4 (проводник/браузеры) — фокус в адрес. F4 без
+        // модификатора намеренно: Alt+F4 закрывает окно на уровне ОС и сюда
+        // никогда не доходит.
+        addr_focus = i.consume_key(egui::Modifiers::ALT, egui::Key::D)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::F4);
         // COMMAND = Ctrl на Windows: как в «Проводнике», фокус в поиск.
         find = i.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
         // Буфер обмена — те же сочетания, что в проводнике. Гейт сверху
@@ -925,6 +949,21 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     }
     if home || end {
         fs_sel_edge(fs, end);
+    }
+    if bksp {
+        // «На уровень выше»: на «Этот компьютере» родителя нет — `fs_up`
+        // молча ничего не делает (как и кнопка ↑).
+        fs_up(fs);
+    }
+    if hist_back {
+        fs_back(fs);
+    }
+    if hist_fwd {
+        fs_forward(fs);
+    }
+    if addr_focus {
+        // Кламп (вместе с выделением пути) — при отрисовке строки адреса.
+        fs.focus_addr = true;
     }
     if find {
         // Кламп фокуса будет при отрисовке строки пути — здесь виджета ещё
@@ -1039,6 +1078,16 @@ fn fs_clip_set(fs: &mut FsExplorer, name: &str, cut: bool) {
         name
     );
     fs.failed = false;
+}
+
+/// Строка — тот объект, что лежит в буфере **на вырезание**: Windows гасит
+/// его до самой вставки, поэтому и мы приглушаем имя и добавляем ✂ в
+/// подсказку. Сравнение по полному пути и без регистра — в Windows регистр
+/// путей не значим, а ядро может вернуть его в другом виде.
+fn fs_is_cut(fs: &FsExplorer, name: &str) -> bool {
+    fs.clip
+        .as_ref()
+        .is_some_and(|c| c.cut && fs_join(&fs.path, name).eq_ignore_ascii_case(&c.path))
 }
 
 /// Полный путь вставки: текущий каталог + **имя** источника из буфера.
@@ -1288,11 +1337,27 @@ fn fs_row_path(ui: &mut egui::Ui, fs: &mut FsExplorer) {
             // Строка адреса — как в «Проводнике»: набранный путь уходит в ядро
             // по Enter. Сверяем с `current_path()` (канонический путь без `\\?\`),
             // а не с `fs.path`: сравнивать с префиксной формой запрещено.
-            let addr = ui.add(
-                egui::TextEdit::singleline(&mut fs.addr)
-                    .hint_text("путь — Enter")
-                    .desired_width(200.0),
-            );
+            // `show()` вместо `ui.add()`: нужен не только `Response`, но и
+            // состояние курсора — см. ветку `focus_addr` ниже.
+            let mut addr_out = egui::TextEdit::singleline(&mut fs.addr)
+                .hint_text("путь — Enter")
+                .desired_width(200.0)
+                .show(ui);
+            let addr = addr_out.response;
+            // Alt+D / F4: фокус и **выделение пути целиком** — как в
+            // «Проводнике», набор сразу затирает старый адрес. Прямого
+            // `select_all` у `Response` в egui нет, поэтому диапазон ставим
+            // в состояние TextEdit вручную (0 … длина текста) и кладём обратно
+            // тем же `id`, что и сам виджет.
+            if fs.focus_addr {
+                addr.request_focus();
+                let last = egui::text::CCursor::new(fs.addr.chars().count());
+                let range =
+                    egui::text::CCursorRange::two(egui::text::CCursor::new(0), last);
+                addr_out.state.cursor.set_char_range(Some(range));
+                addr_out.state.store(ui.ctx(), addr.id);
+                fs.focus_addr = false;
+            }
             if addr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let target = fs.addr.trim().to_string();
                 if !target.is_empty() && target != fs.current_path() {
@@ -1681,8 +1746,13 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
 
                             // Скрытые/системные (видны, потому что человек их
                             // включил) приглушаются — как полупрозрачные иконки
-                            // в «Проводнике»: видно, но не кричит.
-                            let name_color = if e.is_secret() {
+                            // в «Проводнике»: видно, но не кричит. Вырезанное
+                            // в буфер гасит Windows до самой вставки — тот же
+                            // приём, только ещё сильнее.
+                            let cut = fs_is_cut(fs, &e.name);
+                            let name_color = if cut {
+                                egui::Color32::from_rgb(120, 120, 132)
+                            } else if e.is_secret() {
                                 egui::Color32::from_rgb(140, 140, 150)
                             } else {
                                 egui::Color32::from_rgb(224, 224, 230)
@@ -1788,6 +1858,9 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                 if e.is_secret() {
                                     tip = format!("{} · скрытый", tip);
                                 }
+                            }
+                            if cut {
+                                tip = format!("{} · вырезано (Ctrl+V вставит сюда)", tip);
                             }
                             let resp = resp.on_hover_text(tip);
 
@@ -2943,6 +3016,24 @@ mod tests {
         assert!(fs.clip.is_some());
         assert!(!fs.clip_cut_on_ok);
         assert!(fs.failed);
+    }
+
+    /// Метка вырезанного: полный путь строки против буфера, без учёта
+    /// регистра (в Windows регистр путей не значим); копирование — не перенос —
+    /// строку не гасит.
+    #[test]
+    fn cut_rows_match_the_buffer_by_path() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.path = String::from(r"C:\docs");
+        fs.clip = Some(FsClip {
+            path: String::from(r"C:\docs\a.txt"),
+            cut: true,
+        });
+        assert!(fs_is_cut(&fs, "a.txt"));
+        assert!(fs_is_cut(&fs, "A.TXT"), "регистр путей не значим");
+        assert!(!fs_is_cut(&fs, "b.txt"));
+        fs.clip.as_mut().unwrap().cut = false;
+        assert!(!fs_is_cut(&fs, "a.txt"), "скопированное не гаснет");
     }
 
     /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.
