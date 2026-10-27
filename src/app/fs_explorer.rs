@@ -30,8 +30,9 @@
 //! - **колонки** «Имя / Тип / Размер / Изменён» + подпись диска и полоса
 //!   свободного места на «Этот компьютере» (данные Win32 приходят из ядра);
 //! - **адресная строка**: набранный путь уходит в ядро по Enter, синхронизируется
-//!   только с ответом (см. [`FsExplorer::addr`]);
-//! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓ —
+//!   только с ответом (см. [`FsExplorer::addr`]); рядом — **поиск** по текущему
+//!   каталогу (чистый фильтр `view`, без IPC, Ctrl+F / ✕ / Escape — очистка);
+//! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓/Home/End —
 //!   [`fs_keys`], [`fs_delete_key`], [`fs_sel_move`]; Delete, как и кнопка
 //!   «✕ Удалить», работает в два шага — песочницы больше нет.
 
@@ -117,6 +118,14 @@ pub(super) struct FsExplorer {
     sort_col: u8,
     /// Направление сортировки: `false` — по возрастанию (первый клик).
     sort_desc: bool,
+    /// Текст поиска: фильтр **текущего** каталога, без IPC и без рекурсии —
+    /// как строка поиска в «Проводнике», только по тому, что уже перечислено.
+    /// Входит в [`fs_build_view`] наравне с фильтром «скрытые».
+    query: String,
+    /// Ctrl+F попросил фокус в строку поиска. Применяется при отрисовке
+    /// `fs_row_path`: фокус клампится только у уже созданного виджета, а
+    /// `fs_keys` отрабатывает **до** отрисовки (см. `draw_fs_window`).
+    focus_search: bool,
     /// Что реально рисуем: `entries` после фильтра «скрытые» и сортировки.
     /// Пересобирается **не каждый кадр**, а только когда меняется вход (новый
     /// листинг, клик по шапке, чекбокс): сортировка сотен строк с
@@ -188,6 +197,8 @@ impl FsExplorer {
             show_hidden: false,
             sort_col: SORT_NAME,
             sort_desc: false,
+            query: String::new(),
+            focus_search: false,
             view: Vec::new(),
             hidden: 0,
             addr: String::new(),
@@ -622,20 +633,42 @@ fn fs_named_input(fs: &mut FsExplorer, prompt: &str) -> Option<String> {
 // ─── Показываемый список: фильтр «скрытые» и сортировка ─────────────────────
 
 /// Пересобирает `view` из `entries`. Зовётся на каждый новый листинг, клик по
-/// шапке колонки и переключение чекбокса «скрытые» — не на каждый кадр.
+/// шапке колонки, переключение чекбокса «скрытые» и **каждый символ** поиска —
+/// не на каждый кадр.
 fn fs_rebuild_view(fs: &mut FsExplorer) {
-    let (view, hidden) = fs_build_view(&fs.entries, fs.show_hidden, fs.sort_col, fs.sort_desc);
+    let (view, hidden) =
+        fs_build_view(&fs.entries, fs.show_hidden, fs.sort_col, fs.sort_desc, &fs.query);
     fs.view = view;
     fs.hidden = hidden;
 }
 
-/// Чистая сборка вида: фильтр скрытых → сортировка. Вынесена из
-/// [`fs_rebuild_view`] отдельной функцией ради юнит-тестов — здесь нет ни
+/// Поиск изменился (ввод символа, ✕ или Ctrl+F-очистка): пересобрать вид и,
+/// если выделенная строка в новый вид не попала, снять выделение — цель,
+/// которой не видно, нельзя оставлять под Delete/F2. Счётчик обновляется
+/// тоже здесь: статус обязан называть число **показанных** совпадений.
+fn fs_query_changed(fs: &mut FsExplorer) {
+    fs_rebuild_view(fs);
+    if let Some(name) = fs.sel.clone() {
+        if !fs.view.iter().any(|e| e.name == name) {
+            fs.sel = None;
+            fs.confirm = None;
+        }
+    }
+    let status = fs_counts(fs);
+    fs.status = status;
+    fs.failed = false;
+}
+
+/// Чистая сборка вида: фильтр скрытых → поиск по имени → сортировка. Вынесена
+/// из [`fs_rebuild_view`] отдельной функцией ради юнит-тестов — здесь нет ни
 /// egui, ни IPC, только вход и выход.
 ///
 /// Директории **всегда** первыми — как гарантирует ядро и как показывает
 /// «Проводник»; направление `desc` меняет порядок только внутри каждой группы,
 /// иначе перевёрнутый список по алфавиту начинался бы с файлов.
+///
+/// `query` — подстрока имени без учёта регистра (пустой запрос = фильтр
+/// выключен); рекурсии нет — ищем только по тому, что уже перечислено.
 ///
 /// Ключ имени — `to_lowercase()` (как у ядра), а не `to_uppercase()`: сравнивать
 /// нужно регистронезависимо, а регистр «ё»/«Ё» обе функции ведут одинаково.
@@ -645,11 +678,13 @@ fn fs_build_view(
     show_hidden: bool,
     col: u8,
     desc: bool,
+    query: &str,
 ) -> (Vec<FsEntry>, usize) {
     let hidden = entries.iter().filter(|e| e.is_secret()).count();
+    let q = query.to_lowercase();
     let mut keyed: Vec<(String, FsEntry)> = entries
         .iter()
-        .filter(|e| show_hidden || !e.is_secret())
+        .filter(|e| (show_hidden || !e.is_secret()) && (q.is_empty() || e.name.to_lowercase().contains(&q)))
         // Ключ — то, по чему сравниваем «в лоб» (кроме размера и даты: у них
         // свои поля). Для колонки «Тип» ключом служит подпись строки — тогда
         // «Папка» и «TXT-файл» сортируются словами, а не байтами имени.
@@ -674,15 +709,44 @@ fn fs_build_view(
     (keyed.into_iter().map(|(_, e)| e).collect(), hidden)
 }
 
-/// Статусная строка: сколько объектов показано и сколько фильтр прячет.
-/// Скрытые считаются всегда — иначе при выключенном фильтре окно молчало бы
-/// о том, что половина каталога спрятана (в «Проводнике» это число тоже есть).
-fn fs_counts(fs: &FsExplorer) -> String {
-    if !fs.show_hidden && fs.hidden > 0 {
-        format!("{} объектов, ещё {} скрытых", fs.view.len(), fs.hidden)
+/// Русское склонение счётного слова: «1 объект / 2 объекта / 5 объектов».
+/// Ловушка-стандарт: 11–14 не склоняются, поэтому сначала проверяется
+/// последняя сотня, и только потом — последняя цифра.
+fn fs_plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let d10 = n % 10;
+    let d100 = n % 100;
+    if d10 == 1 && d100 != 11 {
+        one
+    } else if (2..=4).contains(&d10) && !(12..=14).contains(&d100) {
+        few
     } else {
-        format!("{} объектов", fs.view.len())
+        many
     }
+}
+
+/// Статусная строка: сколько объектов показано, сколько фильтр прячет и — при
+/// активном поиске — сколько совпадений осталось. Скрытые считаются всегда:
+/// иначе при выключенном фильтре окно молчало бы о том, что половина каталога
+/// спрятана (в «Проводнике» это число тоже есть).
+fn fs_counts(fs: &FsExplorer) -> String {
+    let n = fs.view.len();
+    let mut text = if fs.query.is_empty() {
+        format!("{} {}", n, fs_plural(n, "объект", "объекта", "объектов"))
+    } else {
+        format!(
+            "{} {} по запросу «{}»",
+            n,
+            fs_plural(n, "совпадение", "совпадения", "совпадений"),
+            fs.query
+        )
+    };
+    if !fs.show_hidden && fs.hidden > 0 {
+        text.push_str(&format!(
+            ", ещё {}",
+            fs_plural(fs.hidden, "скрытый", "скрытых", "скрытых")
+        ));
+    }
+    text
 }
 
 /// Свободное имя для нового объекта в текущем списке — как Windows при
@@ -734,7 +798,7 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 
 /// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
 /// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения,
-/// Home/End — на крайние строки.
+/// Home/End — на крайние строки, Ctrl+F — фокус в строку поиска.
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
 /// `!ctx.wants_keyboard_input()` — иначе Delete стёр бы выделенное, пока
@@ -764,6 +828,7 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut down = false;
     let mut home = false;
     let mut end = false;
+    let mut find = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -773,6 +838,8 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
         home = i.consume_key(egui::Modifiers::NONE, egui::Key::Home);
         end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
+        // COMMAND = Ctrl на Windows: как в «Проводнике», фокус в поиск.
+        find = i.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
     });
 
     if refresh {
@@ -798,6 +865,11 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     }
     if home || end {
         fs_sel_edge(fs, end);
+    }
+    if find {
+        // Кламп фокуса будет при отрисовке строки пути — здесь виджета ещё
+        // нет, `fs_keys` отрабатывает раньше (см. `draw_fs_window`).
+        fs.focus_search = true;
     }
 }
 
@@ -1039,15 +1111,38 @@ fn fs_row_path(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                     go = Some(target);
                 }
             }
+            // Поиск — клиентский фильтр списка, без IPC и без рекурсии:
+            // каждый символ сразу пересобирает `view` (`fs_query_changed`).
+            // Стоит справа от адреса, как «Поиск» в «Проводнике»; очистка —
+            // ✕ или Escape в поле (фокус снимается, запрос возвращается).
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut fs.query)
+                    .hint_text("поиск — Ctrl+F")
+                    .desired_width(140.0),
+            );
+            if fs.focus_search {
+                search.request_focus();
+                fs.focus_search = false;
+            }
+            let mut esc_clear = false;
+            if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                fs.query.clear();
+                esc_clear = true;
+            }
+            let clear = !fs.query.is_empty()
+                && ui
+                    .small_button("✕")
+                    .on_hover_text("Очистить поиск")
+                    .clicked();
+            if search.changed() || clear || esc_clear {
+                fs_query_changed(fs);
+            }
             // «Вид → Скрытые элементы» из Windows: тумблер пересобирает только
             // локальный вид — ядро и так прислало всё, фильтрация не его дело.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let resp = ui.checkbox(&mut fs.show_hidden, egui::RichText::new("скрытые").size(11.0));
                 if resp.changed() {
-                    fs_rebuild_view(fs);
-                    let status = fs_counts(fs);
-                    fs.status = status;
-                    fs.failed = false;
+                    fs_query_changed(fs);
                 }
             });
         },
@@ -1863,12 +1958,12 @@ mod tests {
             e("desktop.ini", false, 2, 0, FS_ATTR_HIDDEN),
             e("SYSTEM", true, 0, 0, FS_ATTR_SYSTEM),
         ];
-        let (view, hidden) = fs_build_view(&list, false, SORT_NAME, false);
+        let (view, hidden) = fs_build_view(&list, false, SORT_NAME, false, "");
         assert_eq!(hidden, 2);
         assert_eq!(view.len(), 1);
         assert_eq!(view[0].name, "a.txt");
 
-        let (view, hidden) = fs_build_view(&list, true, SORT_NAME, false);
+        let (view, hidden) = fs_build_view(&list, true, SORT_NAME, false, "");
         assert_eq!(view.len(), 3, "включённый фильтр показывает всё");
         assert_eq!(hidden, 2, "счётчик спрятанного не зависит от фильтра");
     }
@@ -1882,7 +1977,7 @@ mod tests {
             e("empty_dir", true, 0, 0, 0),
             e("mid.txt", false, 50, 0, 0),
         ];
-        let (view, _) = fs_build_view(&list, false, SORT_SIZE, true);
+        let (view, _) = fs_build_view(&list, false, SORT_SIZE, true, "");
         let names: Vec<&str> = view.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, vec!["empty_dir", "big.txt", "mid.txt"]);
     }
@@ -1894,9 +1989,9 @@ mod tests {
             e("b", false, 9, 300, 0),
             e("c", false, 7, 200, 0),
         ];
-        let (by_size, _) = fs_build_view(&list, false, SORT_SIZE, false);
+        let (by_size, _) = fs_build_view(&list, false, SORT_SIZE, false, "");
         assert_eq!(names(&by_size), vec!["a", "c", "b"]);
-        let (by_date, _) = fs_build_view(&list, false, SORT_DATE, true);
+        let (by_date, _) = fs_build_view(&list, false, SORT_DATE, true, "");
         assert_eq!(names(&by_date), vec!["b", "c", "a"]);
     }
 
@@ -1905,21 +2000,21 @@ mod tests {
     #[test]
     fn view_sorts_names_case_insensitive() {
         let list = vec![e("B.txt", false, 1, 0, 0), e("a.txt", false, 2, 0, 0)];
-        let (asc, _) = fs_build_view(&list, false, SORT_NAME, false);
+        let (asc, _) = fs_build_view(&list, false, SORT_NAME, false, "");
         assert_eq!(names(&asc), vec!["a.txt", "B.txt"]);
-        let (desc, _) = fs_build_view(&list, false, SORT_NAME, true);
+        let (desc, _) = fs_build_view(&list, false, SORT_NAME, true, "");
         assert_eq!(names(&desc), vec!["B.txt", "a.txt"]);
     }
 
     /// Пустой каталог после фильтра — не ошибка и не пустой `hidden`.
     #[test]
     fn view_handles_empty_and_all_hidden() {
-        let (view, hidden) = fs_build_view(&[], false, SORT_NAME, false);
+        let (view, hidden) = fs_build_view(&[], false, SORT_NAME, false, "");
         assert!(view.is_empty());
         assert_eq!(hidden, 0);
 
         let only_secret = vec![e("desktop.ini", false, 1, 0, FS_ATTR_HIDDEN)];
-        let (view, hidden) = fs_build_view(&only_secret, false, SORT_NAME, false);
+        let (view, hidden) = fs_build_view(&only_secret, false, SORT_NAME, false, "");
         assert!(view.is_empty());
         assert_eq!(hidden, 1);
     }
@@ -2114,6 +2209,85 @@ mod tests {
             })),
         );
         assert!(fs.sel_pending.is_none());
+    }
+
+    /// Поиск — подстрока имени без учёта регистра, поверх фильтра «скрытые»;
+    /// директории по-прежнему первыми, пустой запрос ничего не прячет.
+    #[test]
+    fn view_filters_by_query() {
+        let list = vec![
+            e("Report.txt", false, 1, 0, 0),
+            e("report_final.md", false, 2, 0, 0),
+            e("notes.txt", false, 3, 0, 0),
+            e("REPORTS", true, 0, 0, 0),
+            e("hidden_report", false, 4, 0, FS_ATTR_HIDDEN),
+            e("Отчёт.docx", false, 5, 0, 0),
+        ];
+        let (view, hidden) = fs_build_view(&list, false, SORT_NAME, false, "report");
+        assert_eq!(hidden, 1, "скрытые считаются всегда, даже под запросом");
+        let got = names(&view);
+        assert_eq!(got.len(), 3, "REPORTS + Report.txt + report_final.md");
+        assert_eq!(got[0], "REPORTS", "директории первыми и под запросом");
+        assert!(got.contains(&"Report.txt"));
+        assert!(got.contains(&"report_final.md"));
+        assert!(!got.contains(&"hidden_report"), "скрытый не виден");
+        assert!(!got.contains(&"notes.txt"), "не совпадает — не показан");
+
+        // Пустой запрос — весь видимый список.
+        let (all, _) = fs_build_view(&list, false, SORT_NAME, false, "");
+        assert_eq!(all.len(), 5, "5 видимых из 6 записей");
+
+        // Кириллица тоже без учёта регистра.
+        let (cyr, _) = fs_build_view(&list, false, SORT_NAME, false, "ОТЧЁТ");
+        assert_eq!(cyr.len(), 1);
+        assert_eq!(cyr[0].name, "Отчёт.docx");
+    }
+
+    /// Смена запроса снимает выделение, если его строка больше не видна, —
+    /// цель, которой нет в списке, нельзя оставлять под Delete/F2. Видимое
+    /// выделение переживает чистку.
+    #[test]
+    fn query_change_drops_invisible_selection() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![e("alpha.txt", false, 1, 0, 0), e("beta.txt", false, 2, 0, 0)];
+        fs_rebuild_view(&mut fs);
+        fs.sel = Some(String::from("alpha.txt"));
+        fs.confirm = Some(String::from("alpha.txt"));
+
+        fs.query = String::from("beta");
+        fs_query_changed(&mut fs);
+        assert_eq!(fs.view.len(), 1);
+        assert!(fs.sel.is_none(), "alpha в результат не попала");
+        assert!(fs.confirm.is_none(), "метка удаления снята вместе с ней");
+        assert!(
+            fs.status.contains("1 совпадение по запросу"),
+            "статус называет число и склоняет: {}",
+            fs.status
+        );
+
+        fs.query = String::new();
+        fs.sel = Some(String::from("beta.txt"));
+        fs_query_changed(&mut fs);
+        assert_eq!(fs.sel.as_deref(), Some("beta.txt"), "видимое выделение не трогаем");
+        assert_eq!(fs.status, "2 объекта", "склонение: 2 объекта");
+    }
+
+    /// Счётчики склоняются по-русски, включая ловушку 11–14.
+    #[test]
+    fn counts_pluralize() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![e("a", false, 0, 0, 0)];
+        fs_rebuild_view(&mut fs);
+        assert_eq!(fs_counts(&fs), "1 объект");
+        fs.entries.push(e("b", false, 0, 0, 0));
+        fs_rebuild_view(&mut fs);
+        assert_eq!(fs_counts(&fs), "2 объекта");
+        fs.entries = (0..11).map(|i| e(&format!("f{}", i), false, 0, 0, 0)).collect();
+        fs_rebuild_view(&mut fs);
+        assert_eq!(fs_counts(&fs), "11 объектов");
+        assert_eq!(fs_plural(14, "x", "y", "z"), "z", "14 — не «y»");
+        assert_eq!(fs_plural(21, "x", "y", "z"), "x");
+        assert_eq!(fs_plural(22, "x", "y", "z"), "y");
     }
 
     /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.
