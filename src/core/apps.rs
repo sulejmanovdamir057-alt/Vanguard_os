@@ -117,7 +117,10 @@ pub fn uninstall_app(id: &str) -> Result<String, String> {
 
 /// Рекурсивное копирование папки. Обычный `std::fs`: приложения маленькие,
 /// а отдельный поток здесь был бы сложностью без выигрыша.
-fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+///
+/// `pub`: та же функция копирует деревья в проводнике (`Request::FsCopy`) —
+/// одно правило «занятое имя не перезаписывать» живёт в вызывающем.
+pub fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to)
         .map_err(|e| format!("не удалось создать {}: {}", to.display(), e))?;
     let rd = std::fs::read_dir(from).map_err(|e| e.to_string())?;

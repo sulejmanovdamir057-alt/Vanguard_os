@@ -38,7 +38,10 @@
 //! - **окно «Свойства»** (пункт меню и Alt+Enter): свой отдельный `egui::Window`
 //!   поверх списка, [`fs_props_window`] — [`fs_props_rows`], строки чистые и
 //!   тестируются без окна. Диалог держит **снимок** объекта (см. [`FsProps`]),
-//!   поэтому переживает F5 и закрывается своим крестиком.
+//!   поэтому переживает F5 и закрывается своим крестиком;
+//! - **буфер обмена** (Ctrl+C/X/V, ПКМ «Вырезать»/«Копировать», кнопка
+//!   «⎗ Вставить»): копия уходит в ядро запросом `FsCopy`, перенос — обычным
+//!   `FsRename`, буфер гасит **только успешный** перенос ([`fs_clip_settle`]).
 
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -87,6 +90,17 @@ const SORT_TYPE: u8 = 3;
 ///
 /// Здесь лежит последний ответ `FsList` и открытый в редакторе файл — поэтому
 /// рисование не делает ни одного `std::fs`.
+/// Запись буфера обмена: что и куда клали. `cut` — перенос вместо копии
+/// (Ctrl+X / «Вырезать»): при успешной вставке источник удаляется.
+#[derive(Clone)]
+struct FsClip {
+    /// Абсолютный путь источника (сырой, с `\\?\` не нужен — берём из ответа
+    /// ядра через `fs_join` + `fs_pretty` в момент копирования).
+    path: String,
+    /// true — вырезание: вставка перемещает и очищает буфер.
+    cut: bool,
+}
+
 pub(super) struct FsExplorer {
     /// Абсолютный перечисленный каталог; пусто — виртуальный уровень
     /// «Этот компьютер». Ставится **только по ответу ядра**, а не в момент
@@ -175,6 +189,14 @@ pub(super) struct FsExplorer {
     /// с выделением. Пустой `path` у диска — норма (на «Этот компьютере» пути
     /// нет, сам диск `C:\` и есть путь).
     props: Option<FsProps>,
+    /// Буфер обмена проводника (Ctrl+C/X, пункт меню): абсолютный путь
+    /// источника и признак «вырезать». Живёт до перезапуска окна — как в
+    /// Windows, а не до смены каталога: вставка возможна из другого дерева.
+    clip: Option<FsClip>,
+    /// Копирование ушло в ядро **как вырезание** — при успехе буфер очистить
+    /// (вставка-перенос в Windows гасит исходник, копирование оставляет).
+    /// Снимается и на ошибке: неудавшаяся вставка не должна терять буфер.
+    clip_cut_on_ok: bool,
     /// Та же счётная дуга, что у шелла: `update()` держит по ней кадр живым,
     /// а панель задач показывает «⚙». Общая именно потому, что счётчик один.
     bg: Arc<AtomicUsize>,
@@ -224,6 +246,8 @@ impl FsExplorer {
             pending: None,
             ask_ai: None,
             props: None,
+            clip: None,
+            clip_cut_on_ok: false,
             bg,
         }
     }
@@ -378,6 +402,8 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
         },
         FsReply::Mutated { clear_sel, result } => match result {
             Ok(_) => {
+                // Вставка-перенос дошла — буфер гасит только успех (см. `fs_paste`).
+                fs_clip_settle(fs, true);
                 if clear_sel {
                     fs.sel = None;
                     fs.confirm = None;
@@ -386,8 +412,10 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
                 fs_spawn(fs, Request::FsList { path }, FsKind::Listing);
             }
             // Мутация не прошла: выделять нечего — приказ снимаем, иначе он
-            // применился бы к чужому листингу при следующем открытии.
+            // применился бы к чужому листингу при следующем открытии. Буфер
+            // при этом остаётся: вырезанное не пропало из-за одной ошибки.
             Err(e) => {
+                fs_clip_settle(fs, false);
                 fs.sel_pending = None;
                 fs_fail(fs, e);
             }
@@ -814,7 +842,7 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 /// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
 /// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения,
 /// Home/End — на крайние строки, Ctrl+F — фокус в строку поиска,
-/// Alt+Enter — свойства выделенного.
+/// Ctrl+C/X/V — буфер обмена, Alt+Enter — свойства выделенного.
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
 /// `!ctx.wants_keyboard_input()` — иначе Delete стёр бы выделенное, пока
@@ -846,6 +874,9 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut end = false;
     let mut find = false;
     let mut props = false;
+    let mut clip_copy = false;
+    let mut clip_cut = false;
+    let mut clip_paste = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -857,6 +888,12 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
         // COMMAND = Ctrl на Windows: как в «Проводнике», фокус в поиск.
         find = i.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
+        // Буфер обмена — те же сочетания, что в проводнике. Гейт сверху
+        // (`!wants_keyboard_input`) значит: пока фокус в адресной строке или
+        // редакторе, Ctrl+C копирует **текст** поля, а не файл — как в Windows.
+        clip_copy = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
+        clip_cut = i.consume_key(egui::Modifiers::COMMAND, egui::Key::X);
+        clip_paste = i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
         // Alt+Enter — «Свойства», как в проводнике. Модификатор обязан быть
         // ровно ALT: без этого строка перехватила бы и голый Enter. Чтение
         // глобального хоткея стола идёт **до** окон, но оно тоже пропускает
@@ -900,6 +937,21 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         if let Some(name) = fs.sel.clone() {
             fs_props_open(fs, &name);
         }
+    }
+    // Ctrl+C/X/V — в том же порядке, что и в «Проводнике»: копирование
+    // оставляет буфер, перенос гасит его при успешной вставке (`fs_paste`).
+    if clip_copy {
+        if let Some(name) = fs.sel.clone() {
+            fs_clip_set(fs, &name, false);
+        }
+    }
+    if clip_cut {
+        if let Some(name) = fs.sel.clone() {
+            fs_clip_set(fs, &name, true);
+        }
+    }
+    if clip_paste {
+        fs_paste(fs);
     }
 }
 
@@ -961,6 +1013,112 @@ fn fs_sel_at(fs: &mut FsExplorer, idx: usize) {
         fs.confirm = None;
         fs.sel = Some(name);
         fs.scroll_to_sel = true;
+    }
+}
+
+// ─── Буфер обмена: Ctrl+C / Ctrl+X / Ctrl+V ─────────────────────────────────
+
+/// Кладёт запись `name` текущего каталога в буфер окна (Ctrl+C/X, пункт ПКМ).
+///
+/// Путь собирается **в момент копирования** и дальше не пересчитывается:
+/// вставка идёт в тот каталог, что открыт сейчас, а источник остаётся тем,
+/// что видел человек (в Windows ровно так — вырезал в одном дереве, вставил
+/// в другом). Корень диска не кладём: копировать его ядро запрещает, а буфер,
+/// который падает при каждой вставке, хуже честного отказа уже сейчас.
+fn fs_clip_set(fs: &mut FsExplorer, name: &str, cut: bool) {
+    let path = fs_join(&fs.path, name);
+    if Path::new(&path).parent().is_none() {
+        fs.status = String::from("Корень диска в буфер не кладём — копировать его нельзя.");
+        fs.failed = false;
+        return;
+    }
+    fs.clip = Some(FsClip { path, cut });
+    fs.status = format!(
+        "{}: «{}» — вставьте в любой каталог (Ctrl+V).",
+        if cut { "Вырезано" } else { "Скопировано" },
+        name
+    );
+    fs.failed = false;
+}
+
+/// Полный путь вставки: текущий каталог + **имя** источника из буфера.
+/// Чистая функция — юнит-тесты гоняют её без окна и без IPC.
+///
+/// Имя берётся последним компонентом пути, поэтому копия ложится рядом с
+/// источником, а не внутрь него. `dir` пустым бывать не должен — на
+/// «Этот компьютере» вставлять некуда, [`fs_paste`] отсекает это раньше.
+fn fs_paste_dst(dir: &str, src: &str) -> String {
+    let name = Path::new(src)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    fs_join(dir, &name)
+}
+
+/// Вставка: копия (`FsCopy`) либо перенос (`FsRename`) в текущий каталог.
+///
+/// Флаг [`FsExplorer::clip_cut_on_ok`] ставится **до** отправки и снимается в
+/// [`fs_clip_settle`] по ответу: перенос гасит буфер только при успехе —
+/// неудачная вставка не должна терять вырезанное. Занятая цель — ошибка со
+/// словами ядра (автопереименование «имя - копия» в проводнике мы не делаем:
+/// оно требовало бы нового листинга ради косметики).
+fn fs_paste(fs: &mut FsExplorer) {
+    let Some(clip) = fs.clip.clone() else {
+        fs.status = String::from("Буфер обмена пуст — сначала Ctrl+C или Ctrl+X.");
+        fs.failed = false;
+        return;
+    };
+    if fs.busy {
+        fs.status = String::from("Предыдущий запрос к ядру ещё идёт…");
+        fs.failed = false;
+        return;
+    }
+    if fs.path.is_empty() {
+        fs.status = String::from("На «Этот компьютере» вставлять некуда — откройте папку.");
+        fs.failed = false;
+        return;
+    }
+    let dst = fs_paste_dst(&fs.path, &clip.path);
+    if dst.eq_ignore_ascii_case(&clip.path) {
+        fs.status = String::from("Источник уже в этом каталоге — вставлять некуда.");
+        fs.failed = false;
+        return;
+    }
+    fs.clip_cut_on_ok = clip.cut;
+    let started = if clip.cut {
+        fs_spawn(
+            fs,
+            Request::FsRename {
+                from: clip.path,
+                to: dst,
+            },
+            FsKind::Mutating { clear_sel: false },
+        )
+    } else {
+        fs_spawn(
+            fs,
+            Request::FsCopy {
+                src: clip.path,
+                dst,
+            },
+            FsKind::Mutating { clear_sel: false },
+        )
+    };
+    if !started {
+        // Запрос не ушёл — ответа не будет вовсе, флаг висеть не должен.
+        fs.clip_cut_on_ok = false;
+    }
+}
+
+/// Ответ на мутацию: успех гасит буфер только у переноса, ошибка не гасит
+/// ничего (см. [`fs_paste`]). Вызывается из **обеих** веток `Mutated` в
+/// [`fs_apply_reply`]; для прочих мутаций — no-op, флаг там не выставлен.
+fn fs_clip_settle(fs: &mut FsExplorer, ok: bool) {
+    if fs.clip_cut_on_ok {
+        if ok {
+            fs.clip = None;
+        }
+        fs.clip_cut_on_ok = false;
     }
 }
 
@@ -1210,6 +1368,20 @@ fn fs_row_actions(ui: &mut egui::Ui, fs: &mut FsExplorer) {
             fs_btn_create(ui, fs, "＋ Файл", "Введите имя файла.", |path| {
                 Request::FsCreate { path }
             });
+            ui.separator();
+            // Вставка — единственная кнопка, которой не нужно выделение:
+            // цель задаёт текущий каталог. Активна, пока в буфере есть что-то
+            // (в пустом меню проводника пункт тоже пропадает).
+            if ui
+                .add_enabled(
+                    fs.clip.is_some() && !fs.busy,
+                    egui::Button::new("⎗ Вставить"),
+                )
+                .on_hover_text("Ctrl+V — вставить в текущий каталог")
+                .clicked()
+            {
+                fs_paste(fs);
+            }
             ui.separator();
             // Клонируем имя сразу: ниже идёт `&mut fs`, а цикл по entries
             // держал бы на него заимствование.
@@ -1476,6 +1648,9 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         let mut m_copy: Option<String> = None;
                         let mut m_ai: Option<String> = None;
                         let mut m_props: Option<String> = None;
+                        // (имя, вырезать?) — пункт работает по строке, над
+                        // которой меню открылось, а не по выделению.
+                        let mut m_clip: Option<(String, bool)> = None;
                         for e in &fs.view {
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(w, LIST_ROW_H),
@@ -1654,6 +1829,26 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                     m_rename = Some(e.name.clone());
                                 }
                                 ui.separator();
+                                // Вырезать/Копировать — как в «Проводнике»;
+                                // диску не предлагаем (корень не копируется и
+                                // не переносится — см. `fs_clip_set`).
+                                if !e.is_drive() {
+                                    if ui
+                                        .button("Вырезать")
+                                        .on_hover_text("Ctrl+X")
+                                        .clicked()
+                                    {
+                                        m_clip = Some((e.name.clone(), true));
+                                    }
+                                    if ui
+                                        .button("Копировать")
+                                        .on_hover_text("Ctrl+C")
+                                        .clicked()
+                                    {
+                                        m_clip = Some((e.name.clone(), false));
+                                    }
+                                    ui.separator();
+                                }
                                 if ui.button("Копировать путь").clicked() {
                                     m_copy = Some(e.name.clone());
                                 }
@@ -1725,6 +1920,18 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         if let Some(name) = m_props {
                             fs_props_open(fs, &name);
                         }
+                        if let Some((name, cut)) = m_clip {
+                            // Правый клик выделение не меняет (см. `resp.clicked`
+                            // выше) — но буфер берётся **из** выделения, поэтому
+                            // строка, над которой открылось меню, и становится
+                            // выделенной: один источник правды, метка удаления
+                            // при смене цели снимается.
+                            if fs.sel.as_deref() != Some(name.as_str()) {
+                                fs.confirm = None;
+                            }
+                            fs.sel = Some(name.clone());
+                            fs_clip_set(fs, &name, cut);
+                        }
 
                         // Пустое место списка — «Проводник» и тут говорит:
                         // левый клик снимает выделение, правый открывает меню
@@ -1747,12 +1954,20 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         let mut e_up = false;
                         let mut e_rebuild = false;
                         let mut e_new = false;
+                        let mut e_paste = false;
                         fill.context_menu(|ui| {
                             // «Создать папку» только внутри каталога: на
                             // «Этот компьютере» создавать нечего (как в
                             // Windows — там пункт просто отсутствует).
                             if !fs.path.is_empty() && ui.button("＋ Папка").clicked() {
                                 e_new = true;
+                            }
+                            // «Вставить» — только когда в буфере что-то есть:
+                            // пустой пункт в меню проводника тоже отсутствует.
+                            if fs.clip.is_some()
+                                && ui.button("Вставить").on_hover_text("Ctrl+V").clicked()
+                            {
+                                e_paste = true;
                             }
                             if ui.button("⟳ Обновить").clicked() {
                                 e_refresh = true;
@@ -1790,6 +2005,8 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                 Request::FsMkdir { path },
                                 FsKind::Mutating { clear_sel: false },
                             );
+                        } else if e_paste {
+                            fs_paste(fs);
                         } else if e_rebuild {
                             fs_rebuild_view(fs);
                             let status = fs_counts(fs);
@@ -2625,6 +2842,107 @@ mod tests {
         // Чужое имя (например, ушедшее под фильтр) — молча ничего.
         fs_props_open(&mut fs, "пропавшая.txt");
         assert_eq!(fs.props.as_ref().unwrap().entry.name, "a.txt");
+    }
+
+    /// Вставка кладёт копию **рядом с источником**: в текущий каталог уходит
+    /// только имя источника, а не весь его путь.
+    #[test]
+    fn paste_dst_uses_name_in_current_dir() {
+        assert_eq!(fs_paste_dst(r"C:\docs", r"D:\src\a.txt"), r"C:\docs\a.txt");
+        // Каталог с хвостовым слэшем — без двойного разделителя.
+        assert_eq!(fs_paste_dst(r"C:\", r"D:\src\a.txt"), r"C:\a.txt");
+    }
+
+    /// Корень диска в буфер не кладётся (и с «Этот компьютера», где имя диска
+    /// — уже путь): иначе вставка всегда падала бы в ядре. Обычный файл —
+    /// кладётся, путь запоминается **на момент копирования**.
+    #[test]
+    fn clip_set_refuses_drive_root() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs_clip_set(&mut fs, r"C:\", false);
+        assert!(fs.clip.is_none());
+        assert!(!fs.failed, "отказ — не ошибка ядра, красным не красим");
+
+        fs.path = String::from(r"C:\docs");
+        fs_clip_set(&mut fs, "a.txt", true);
+        let clip = fs.clip.as_ref().expect("файл в буфер кладётся");
+        assert_eq!(clip.path, r"C:\docs\a.txt");
+        assert!(clip.cut, "Ctrl+X помечает перенос");
+    }
+
+    /// Три отказа вставки **без IPC**: пустой буфер, «Этот компьютер»
+    /// (вставлять некуда) и уже идущий запрос. Ни один из них не должен ни
+    /// отправить сокет, ни потерять буфер, ни оставить флаг переноса.
+    #[test]
+    fn paste_refuses_without_touching_network() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs_paste(&mut fs);
+        assert!(fs.clip.is_none());
+        assert!(fs.status.contains("Буфер обмена пуст"));
+
+        fs.clip = Some(FsClip {
+            path: String::from(r"D:\src\a.txt"),
+            cut: true,
+        });
+        fs_paste(&mut fs);
+        assert_eq!(fs.clip.as_ref().unwrap().path, r"D:\src\a.txt");
+        assert!(fs.status.contains("Этот компьютер"));
+        assert!(!fs.clip_cut_on_ok);
+
+        fs.path = String::from(r"C:\docs");
+        fs.busy = true;
+        fs_paste(&mut fs);
+        assert!(fs.clip.is_some(), "отказ по занятости буфер не гасит");
+        assert!(!fs.clip_cut_on_ok, "нешедший запрос флаг не оставляет");
+    }
+
+    /// Перенос гасит буфер только при успехе; копирование — никогда.
+    #[test]
+    fn clip_settle_clears_only_a_successful_cut() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.clip = Some(FsClip {
+            path: String::from(r"D:\a.txt"),
+            cut: true,
+        });
+        fs.clip_cut_on_ok = true;
+        fs_clip_settle(&mut fs, false);
+        assert!(fs.clip.is_some(), "ошибка вставки сохраняет вырезанное");
+        assert!(!fs.clip_cut_on_ok, "флаг снимается в любом случае");
+
+        fs.clip_cut_on_ok = true;
+        fs_clip_settle(&mut fs, true);
+        assert!(fs.clip.is_none(), "успешный перенос гасит буфер");
+
+        // Копирование: флаг не выставлен — гасить нечего.
+        fs.clip = Some(FsClip {
+            path: String::from(r"D:\a.txt"),
+            cut: false,
+        });
+        fs_clip_settle(&mut fs, true);
+        assert!(fs.clip.is_some(), "копирование буфер оставляет");
+    }
+
+    /// Ответ ядра с ошибкой — ветка `Mutated/Err` в [`fs_apply_reply`]:
+    /// буфер остаётся, флаг снимается. Ветка ошибки не запускает листинг,
+    /// поэтому тест обходится без сокета.
+    #[test]
+    fn failed_mutation_keeps_the_clip() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.clip = Some(FsClip {
+            path: String::from(r"D:\a.txt"),
+            cut: true,
+        });
+        fs.clip_cut_on_ok = true;
+        fs_apply_reply(
+            &mut fs,
+            FsReply::Mutated {
+                clear_sel: false,
+                result: Err(String::from("занято")),
+            },
+        );
+        assert!(fs.clip.is_some());
+        assert!(!fs.clip_cut_on_ok);
+        assert!(fs.failed);
     }
 
     /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.

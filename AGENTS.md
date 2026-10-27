@@ -69,7 +69,7 @@ only the *file layout* changed, and `vanguard_core.exe` still exists for `vg cor
   instead of calling cargo by hand.** One call kills the stray `vanguard_os`/`vanguard_core` (they lock
   `target\debug\*.exe`), runs cargo with stdout/stderr redirected to files, prints every
   `error`/`warning:` line plus the elapsed time, and exits **truthfully** (0 = clean, 1 = findings).
-  `all` is the pre-commit gate: check + build + `tools\fs_smoke.ps1` (52 checks against the core
+  `all` is the pre-commit gate: check + build + `tools\fs_smoke.ps1` (64 checks against the core
   over raw TCP), ~10 s warm. `run` and `core` build first and then start the binary with the repo
   root as CWD — remember the CWD rules below. `-keep` skips the kill step when the app must stay
   open.
@@ -540,7 +540,7 @@ LLM. Everything else that does not start with `/` is sent to the LLM.
 
 ## File explorer «Файлы» — all drives, sandbox removed (added 2026-10-14, jail cut 2026-10-18)
 
-Seven requests in `src/ipc.rs` (`FsList`/`FsRead`/`FsWrite`/`FsCreate`/`FsMkdir`/`FsRename`/`FsDelete`)
+Eight requests in `src/ipc.rs` (`FsList`/`FsRead`/`FsWrite`/`FsCreate`/`FsMkdir`/`FsRename`/`FsCopy`/`FsDelete`)
 and their handlers in `src/bin/core.rs`. Every path a client sends is now **absolute**
 (`C:\Users\...`), and an empty `FsList.path` means the virtual level «Этот компьютер», where the
 core answers with the drive letters it finds (`C:\`, `D:\` …). Every path still goes through
@@ -578,6 +578,7 @@ is the thing to preserve when touching any of it:
 | hover tooltips | `fs_pane_list` | every row now has `on_hover_text`: drives = kind · FS · free/total, files = type · size · modified, folders = type · modified, secrets additionally tagged «скрытый» |
 | search | `fs_query_changed`/`fs_build_view` | a `TextEdit` right of the address bar filters `view` by **substring of the name, case-insensitive, current folder only** (no IPC, no recursion — honest simplification vs Explorer's recursive search). Every keystroke rebuilds the view **and** re-checks the selection: a row that fell out of the view drops `sel`+`confirm` (Delete/F2 must never target an invisible row). `Ctrl+F` focuses the box (`focus_search` flag — `fs_keys` runs before the row is drawn, so the focus can only be clamped on an already-built widget), ✕ or Escape clears. Status reads `«N совпадений по запросу …»` |
 | properties dialog | `fs_props_open`/`fs_props_rows`/`fs_props_window` | ПКМ → «Свойства» **and Alt+Enter** open a separate `egui::Window` (fixed id `fs_props_window` — an id derived from the title would reset the position for every new object). The dialog stores a **snapshot** (`FsProps { path, entry }`), so it survives F5 and closes only via its own ✕ (`open` ⇄ `fs.props`). Rows are a **pure** `Vec<(label, value)>`: file = type/location/full path/size-in-bytes/date/attrs (no size row for folders — we never compute folder size, absence beats a lying «0 Б»); drive = kind/label/FS/total/used/free+%, with the volume block hidden when `total == 0` (an old core may omit it). Drawn from `draw_fs_window` **before** the `is_open` check, so the dialog outlives the list window. Alt+Enter needed a gate in `desktop.rs::handle_hotkeys` (`!i.modifiers.alt`): that hotkey reads Enter **before** windows draw, so without it one Alt+Enter would both focus the terminal and open properties |
+| clipboard | `fs_clip_set`/`fs_paste`/`fs_paste_dst`/`fs_clip_settle` + `FsExplorer::{clip, clip_cut_on_ok}` + `FsClip` | **Ctrl+C / Ctrl+X / Ctrl+V**, ПКМ → «Вырезать»/«Копировать», a «⎗ Вставить» button (enabled only when the buffer holds something) and «Вставить» in the empty-area menu — four entrances, one pair of helpers. New eighth request `FsCopy { src, dst }` (a *variant*, so no `#[serde(default)]` — an old core answers «битый запрос»); the core's `fs_copy` reuses `apps::copy_dir` (now `pub`) and refuses the same four things `fs_rename` does: occupied target, missing parent, drive root, and a tree copied into itself. Buffer rules: path is **captured at copy time** (paste lands in whatever folder is open then, as in Explorer), a drive root is never put in the buffer (it would only ever fail at paste), the target is `fs_paste_dst` = current dir + last path component of the source, and `clip_cut_on_ok` is set before the spawn and settled by **both** `Mutated` branches — only a *successful* cut clears the buffer, a failed paste keeps it. The three early refusals (empty buffer / «Этот компьютер» / `busy`) return before any socket, which is what makes them unit-testable |
 
 | rule | why it exists |
 |---|---|
@@ -617,12 +618,14 @@ Two wire-level details worth not "cleaning up":
 Smoke test: `%TEMP%\opencode\fs_smoke.ps1` (ASCII-only — PS 5.1 chokes on Cyrillic in a `.ps1`
 here) starts a fresh `vanguard_core.exe` over 8.3 short paths, drives the six original requests
 over raw TCP and parses both JSON levels of `Response::Ok`. It asserts behaviour, not message
-text — the error strings are Russian, so substring matching on them is unreliable. **52 checks,
+text — the error strings are Russian, so substring matching on them is unreliable. **64 checks,
 last run 2026-10-27, all passing** — virtual root listing drives, `mtime` **and `attrs`** carried,
 drive rows carrying `total`/`free`/`fs_type`/`dtype`/`label`, `..`/relative/
 blank rejected, drive-root delete and rename refused, `create_new` occupied-name guard, rename
 refusing an occupied target with the victim intact, `FsWrite` still overwriting on the SAVE path,
-and no scratch files left behind. Two PS 5.1 traps it encodes: every `.Count` goes through `@()`
+`fs_copy` (file content carried, occupied target/missing parent/drive root/self-nesting refused,
+recursive tree copy with the source intact), and no scratch files left behind. Two PS 5.1 traps it
+encodes: every `.Count` goes through `@()`
 (a *single* object reports `$null`, not `1`), and the path used for assertions is taken from the
 core's own reply, because `$env:TEMP` is an **8.3 short name** in this environment
 (`C:\Users\73B5~1\...`) while the core echoes the canonical long one.

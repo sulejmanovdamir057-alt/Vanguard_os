@@ -6,7 +6,8 @@
 # the .. / relative-path rejections and the drive-root delete/rename guards,
 # plus the Windows-like extension: attrs on entries and label/fs_type/dtype/
 # free/total on drive rows (GetDriveTypeW / GetVolumeInformationW /
-# GetDiskFreeSpaceExW FFI in the core).
+# GetDiskFreeSpaceExW FFI in the core), and fs_copy (occupied target, missing
+# parent, drive root and self-nesting guards, recursive tree copy).
 param(
     # Default = the repo root: this script lives in <repo>\tools.
     [string]$repo = (Split-Path -Parent $PSScriptRoot)
@@ -186,6 +187,31 @@ if ($lo) { $moved = $lo.entries | Where-Object { $_.name -eq 'b.txt' } }
 Check 'renamed file is listed' ($null -ne $moved) "names=$($lo.entries.name -join ',')"
 Check 'file size is carried' ($moved -and $moved.size -eq 14) "size=$($moved.size)"
 Check 'file mtime is carried' ($moved -and $moved.mtime -gt 0) "mtime=$($moved.mtime)"
+
+# ---- 6b. fs_copy: file copy, guards, tree copy -----------------------------
+# $f2 holds 'hello vanguard' (written to $f1, then renamed). Every dst below
+# is built from the canonical $scratch the core echoed, never from $env:TEMP.
+$c1 = Join-Path $scratch 'copy1.txt'
+Check 'fs_copy copies a file' ((Invoke-Req @{ cmd = 'fs_copy'; src = $f2; dst = $c1 }).kind -eq 'ok') 'copy failed'
+Check 'copy carries the content' ((Get-Content -LiteralPath $c1 -Raw) -eq 'hello vanguard') 'content differs'
+$r = Invoke-Req @{ cmd = 'fs_copy'; src = $f2; dst = $c1 }
+Check 'fs_copy refuses occupied target' ($r -and $r.kind -eq 'err') "got: $($r | ConvertTo-Json -Compress)"
+Check 'copy victim kept its content' ((Get-Content -LiteralPath $c1 -Raw) -eq 'hello vanguard') 'victim damaged'
+$r = Invoke-Req @{ cmd = 'fs_copy'; src = $f2; dst = (Join-Path (Join-Path $scratch 'nodir') 'x.txt') }
+Check 'fs_copy refuses missing parent' ($r -and $r.kind -eq 'err') "got: $($r | ConvertTo-Json -Compress)"
+$r = Invoke-Req @{ cmd = 'fs_copy'; src = 'C:\'; dst = (Join-Path $scratch 'root.txt') }
+Check 'fs_copy refuses drive root' ($r -and $r.kind -eq 'err') "got: $($r | ConvertTo-Json -Compress)"
+
+# Tree copy: a subdir with an inner file, copied whole, source untouched.
+$sub = Join-Path $scratch 'sub'
+Check 'fs_mkdir makes the copy source' ((Invoke-Req @{ cmd = 'fs_mkdir'; path = $sub }).kind -eq 'ok') 'mkdir failed'
+Check 'fs_create fills the source' ((Invoke-Req @{ cmd = 'fs_create'; path = (Join-Path $sub 'inner.txt') }).kind -eq 'ok') 'create failed'
+$sub2 = Join-Path $scratch 'sub2'
+Check 'fs_copy copies a tree' ((Invoke-Req @{ cmd = 'fs_copy'; src = $sub; dst = $sub2 }).kind -eq 'ok') 'tree copy failed'
+Check 'tree copy carries the inner file' (Test-Path -LiteralPath (Join-Path $sub2 'inner.txt')) 'inner missing'
+Check 'tree copy kept the source' (Test-Path -LiteralPath (Join-Path $sub 'inner.txt')) 'source gone'
+$r = Invoke-Req @{ cmd = 'fs_copy'; src = $sub; dst = (Join-Path $sub 'inside') }
+Check 'fs_copy refuses copying a tree into itself' ($r -and $r.kind -eq 'err') "got: $($r | ConvertTo-Json -Compress)"
 
 $r = Invoke-Req @{ cmd = 'fs_read'; path = $scratch }
 Check 'refuse reading a directory' ($r -and $r.kind -eq 'err') "got: $($r | ConvertTo-Json -Compress)"

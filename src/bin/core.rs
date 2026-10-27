@@ -185,6 +185,7 @@ fn handle_client(
             Request::FsCreate { path } => send(&mut writer, &fs_create(&path)),
             Request::FsMkdir { path } => send(&mut writer, &fs_mkdir(&path)),
             Request::FsRename { from, to } => send(&mut writer, &fs_rename(&from, &to)),
+            Request::FsCopy { src, dst } => send(&mut writer, &fs_copy(&src, &dst)),
             Request::FsDelete { path } => send(&mut writer, &fs_delete(&path)),
         }
     }
@@ -1298,6 +1299,57 @@ fn fs_rename(from: &str, to: &str) -> Response {
     match std::fs::rename(&src, &dst) {
         Ok(()) => fs_reply(Ok(fs_pretty(&dst))),
         Err(e) => Response::err(format!("не удалось переименовать: {}", e)),
+    }
+}
+
+/// Копирование файла или дерева каталогов `src` → полный путь `dst`.
+///
+/// Правила ровно те же, что у `fs_rename`/`fs_create`: занятая цель — ошибка
+/// (перезапись в проводнике — отдельный диалог, а молчаливое уничтожение
+/// жертвы мы уже однажды поймали), корень диска не копируется, и дерево не
+/// может уйти внутрь самого себя — `dst` внутри `src` означал бы рекурсию в
+/// себя (при `copy_dir` это бесконечный цикл, остановился бы только на
+/// «файл существует» — но лучше сказать об этом словами).
+fn fs_copy(src: &str, dst: &str) -> Response {
+    let from = match resolve_path(src) {
+        Ok(p) => p,
+        Err(e) => return Response::err(e),
+    };
+    let to = match resolve_path(dst) {
+        Ok(p) => p,
+        Err(e) => return Response::err(e),
+    };
+    if from.parent().is_none() {
+        return Response::err("корень диска копировать нельзя".to_string());
+    }
+    if !from.exists() {
+        return Response::err(format!("нет источника: {}", fs_pretty(&from)));
+    }
+    // `dst` — конечный файл/каталог, а не каталог назначения: в проводнике
+    // вставка всегда даёт новое имя рядом с источником, поэтому родитель
+    // обязан существовать — иначе ошибка про него же.
+    if !to.parent().is_some_and(|p| p.is_dir()) {
+        return Response::err(format!(
+            "каталог назначения не найден: {}",
+            to.parent().map(fs_pretty).unwrap_or_default()
+        ));
+    }
+    if to.exists() {
+        return Response::err(format!("«{}» уже существует — имя занято.", fs_pretty(&to)));
+    }
+    if from.is_dir() && to.starts_with(&from) {
+        return Response::err("нельзя скопировать каталог внутрь самого себя".to_string());
+    }
+    let result = if from.is_dir() {
+        vanguard_os_lib::core::apps::copy_dir(&from, &to)
+    } else {
+        std::fs::copy(&from, &to)
+            .map(|_| ())
+            .map_err(|e| format!("не удалось скопировать: {}", e))
+    };
+    match result {
+        Ok(()) => fs_reply(Ok(fs_pretty(&to))),
+        Err(e) => Response::err(e),
     }
 }
 
