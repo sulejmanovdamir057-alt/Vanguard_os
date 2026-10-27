@@ -21,6 +21,19 @@
 //! результат зависнет до следующего запроса), а `bg_tasks` снимается только
 //! после того, как ответ прочитан — иначе egui уснёт с непрочитанным
 //! результатом в канале.
+//!
+//! # Что здесь «как в Windows» (переработка 2026-10-27)
+//! - **показываемый список отдельно от ответа ядра**: `entries` — что прислало
+//!   ядро (порядок всегда «директории первыми, по алфавиту»), `view` — то, что
+//!   рисуем после фильтра «скрытые» и кликов по шапке колонок. Сортировка и
+//!   фильтр — чисто состояние окна: IPC они не трогают;
+//! - **колонки** «Имя / Тип / Размер / Изменён» + подпись диска и полоса
+//!   свободного места на «Этот компьютере» (данные Win32 приходят из ядра);
+//! - **адресная строка**: набранный путь уходит в ядро по Enter, синхронизируется
+//!   только с ответом (см. [`FsExplorer::addr`]);
+//! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓ —
+//!   [`fs_keys`], [`fs_delete_key`], [`fs_sel_move`]; Delete, как и кнопка
+//!   «✕ Удалить», работает в два шага — песочницы больше нет.
 
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -42,18 +55,25 @@ const ROW_H: f32 = 30.0;
 /// `allocate_space(vec2(0.0, _))`: в `left_to_right` он кладёт нулевой прямоугольник
 /// на 8 px правее края, и min_rect рос на 8 px каждый кадр, пока окно не упиралось
 /// в экран. Высота берётся из этой константы в `fs_panes`.
-const PANE_H: f32 = 300.0;
+const PANE_H: f32 = 340.0;
 
 /// Ширина колонки списка **вместе** с полосой прокрутки справа.
-const LIST_W: f32 = 400.0;
+const LIST_W: f32 = 500.0;
 /// Столько прокрутка забирает у строки: ширина строки списка = `LIST_W - 16`.
 const LIST_GUTTER: f32 = 16.0;
 /// Высота строки списка и отдельно — шапки колонок.
 const LIST_ROW_H: f32 = 21.0;
 const HEADER_H: f32 = 24.0;
-/// Две правые колонки списка, как у столбцов «Размер»/«Дата изменения».
+/// Три правые колонки списка — «Тип» / «Размер» / «Изменён», как у «Проводника».
+const COL_TYPE_W: f32 = 76.0;
 const COL_SIZE_W: f32 = 66.0;
 const COL_DATE_W: f32 = 96.0;
+
+/// Колонки сортировки (значения хранятся в [`FsExplorer::sort_col`]).
+const SORT_NAME: u8 = 0;
+const SORT_SIZE: u8 = 1;
+const SORT_DATE: u8 = 2;
+const SORT_TYPE: u8 = 3;
 
 /// Состояние окна «Файлы».
 ///
@@ -85,8 +105,35 @@ pub(super) struct FsExplorer {
     /// Список уже запрашивался хотя бы раз: иначе при мёртвом ядре окно
     /// стучалось бы заново на каждой рамке.
     loaded: bool,
+    /// Показывать скрытые и системные элементы — то же, что «Вид → Скрытые
+    /// элементы» в «Проводнике». Выключено по умолчанию; фильтр живёт здесь,
+    /// а не в ядре: ядро отдаёт всё (как `dir /a`), решение — настройка окна.
+    show_hidden: bool,
+    /// Какой колонкой сортируем показываемый список: [`SORT_NAME`] / … / [`SORT_DATE`].
+    ///
+    /// Это **UI-состояние, а не приказ ядру**: порядок ответа `FsList` всегда
+    /// «директории первыми, по алфавиту» и остаётся дефолтом; шапка колонки
+    /// пересобирает только локальный `view`, обратно на диск ничего не пишется.
+    sort_col: u8,
+    /// Направление сортировки: `false` — по возрастанию (первый клик).
+    sort_desc: bool,
+    /// Что реально рисуем: `entries` после фильтра «скрытые» и сортировки.
+    /// Пересобирается **не каждый кадр**, а только когда меняется вход (новый
+    /// листинг, клик по шапке, чекбокс): сортировка сотен строк с
+    /// `to_lowercase()` на каждой паре на каждой рамке — пустая трата.
+    view: Vec<FsEntry>,
+    /// Сколько записей отсеял фильтр «скрытые» — для статусной строки.
+    hidden: usize,
+    /// Строка адреса, как в «Проводнике»: её можно набирать, Enter уводит в
+    /// ядро. Синхронизируется **только с ответом ядра** — иначе посреди набора
+    /// текст затирался бы своим же отражением из `path`.
+    addr: String,
     /// Куда ведёт «←»: предыдущие каталоги, самый старый в конце.
     hist: Vec<String>,
+    /// Стрелки ↑/↓ перенесли выделение — следующая отрисовка должна
+    /// доскроллить новую строку в кадр (`Response::scroll_to_me`). Флаг, а не
+    /// мгновенное действие: прямо в цикле нет реакции на строку, которую ищем.
+    scroll_to_sel: bool,
     /// Запрос в полёте. Второй не стартуем — в канале лежит один `Receiver`.
     busy: bool,
     pending: Option<Receiver<FsReply>>,
@@ -126,7 +173,14 @@ impl FsExplorer {
             status: String::from("Загрузка…"),
             failed: false,
             loaded: false,
+            show_hidden: false,
+            sort_col: SORT_NAME,
+            sort_desc: false,
+            view: Vec::new(),
+            hidden: 0,
+            addr: String::new(),
             hist: Vec::new(),
+            scroll_to_sel: false,
             busy: false,
             pending: None,
             ask_ai: None,
@@ -237,13 +291,24 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
                 // (регистр, junction, двойные слэши выравниваются там).
                 fs.path = list.path;
                 fs.entries = list.entries;
-                fs.status = format!("{} объектов", fs.entries.len());
+                // Строка адреса отражает то, что реально показано, — её источник
+                // тоже ответ ядра, а не набранный текст.
+                let addr = fs.current_path();
+                fs.addr = addr;
+                fs_rebuild_view(fs);
+                let status = fs_counts(fs);
+                fs.status = status;
                 fs.failed = false;
             }
             // Список НЕ чистим: показываем прошлый (он как раз и есть текущий
             // адрес) и красную строку причины — так же ведёт себя и Windows,
-            // когда обновить каталог не удалось.
-            Err(e) => fs_fail(fs, e),
+            // когда обновить каталог не удалось. Адрес возвращаем к показанному:
+            // набранный путь, которого список не достиг, врал бы в строке.
+            Err(e) => {
+                let addr = fs.current_path();
+                fs.addr = addr;
+                fs_fail(fs, e);
+            }
         },
         FsReply::Read(res) => match res {
             Ok(f) => {
@@ -482,6 +547,180 @@ fn fs_named_input(fs: &mut FsExplorer, prompt: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+// ─── Показываемый список: фильтр «скрытые» и сортировка ─────────────────────
+
+/// Пересобирает `view` из `entries`. Зовётся на каждый новый листинг, клик по
+/// шапке колонки и переключение чекбокса «скрытые» — не на каждый кадр.
+fn fs_rebuild_view(fs: &mut FsExplorer) {
+    let (view, hidden) = fs_build_view(&fs.entries, fs.show_hidden, fs.sort_col, fs.sort_desc);
+    fs.view = view;
+    fs.hidden = hidden;
+}
+
+/// Чистая сборка вида: фильтр скрытых → сортировка. Вынесена из
+/// [`fs_rebuild_view`] отдельной функцией ради юнит-тестов — здесь нет ни
+/// egui, ни IPC, только вход и выход.
+///
+/// Директории **всегда** первыми — как гарантирует ядро и как показывает
+/// «Проводник»; направление `desc` меняет порядок только внутри каждой группы,
+/// иначе перевёрнутый список по алфавиту начинался бы с файлов.
+///
+/// Ключ имени — `to_lowercase()` (как у ядра), а не `to_uppercase()`: сравнивать
+/// нужно регистронезависимо, а регистр «ё»/«Ё» обе функции ведут одинаково.
+/// Стабильная сортировка сохраняет порядок ядра при равных ключах.
+fn fs_build_view(
+    entries: &[FsEntry],
+    show_hidden: bool,
+    col: u8,
+    desc: bool,
+) -> (Vec<FsEntry>, usize) {
+    let hidden = entries.iter().filter(|e| e.is_secret()).count();
+    let mut keyed: Vec<(String, FsEntry)> = entries
+        .iter()
+        .filter(|e| show_hidden || !e.is_secret())
+        // Ключ — то, по чему сравниваем «в лоб» (кроме размера и даты: у них
+        // свои поля). Для колонки «Тип» ключом служит подпись строки — тогда
+        // «Папка» и «TXT-файл» сортируются словами, а не байтами имени.
+        .map(|e| {
+            let key = match col {
+                SORT_TYPE => fs_fmt_type(e).to_lowercase(),
+                _ => e.name.to_lowercase(),
+            };
+            (key, e.clone())
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        // b.is_dir.cmp(&a.is_dir) — уже «директории первыми»: true > false.
+        let group = b.1.is_dir.cmp(&a.1.is_dir);
+        let ord = match col {
+            SORT_SIZE => a.1.size.cmp(&b.1.size),
+            SORT_DATE => a.1.mtime.cmp(&b.1.mtime),
+            _ => a.0.cmp(&b.0),
+        };
+        group.then(if desc { ord.reverse() } else { ord })
+    });
+    (keyed.into_iter().map(|(_, e)| e).collect(), hidden)
+}
+
+/// Статусная строка: сколько объектов показано и сколько фильтр прячет.
+/// Скрытые считаются всегда — иначе при выключенном фильтре окно молчало бы
+/// о том, что половина каталога спрятана (в «Проводнике» это число тоже есть).
+fn fs_counts(fs: &FsExplorer) -> String {
+    if !fs.show_hidden && fs.hidden > 0 {
+        format!("{} объектов, ещё {} скрытых", fs.view.len(), fs.hidden)
+    } else {
+        format!("{} объектов", fs.view.len())
+    }
+}
+
+// ─── Клавиши окна ───────────────────────────────────────────────────────────
+
+/// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
+/// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения.
+///
+/// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
+/// `!ctx.wants_keyboard_input()` — иначе Delete стёр бы выделенное, пока
+/// человек правит адресную строку или открытый файл. События **потребляются**
+/// (`consume_key`) до отрисовки строк, чтобы ни одна клавиша не досталась
+/// ещё и TextEdit'у.
+///
+/// Enter намеренно не входит: его в начале `update()` перехватывает глобальный
+/// хоткей стола («фокус терминала»), и свой обработчик конфликтовал бы — один
+/// Enter открыл бы файл **и** увёл фокус в терминал. Открытие — двойной клик,
+/// путь — адресная строка (там Enter работает, его глобальный хоткей не ест:
+/// фокус в поле делает `wants_keyboard_input()` истиной).
+///
+/// Контекстное меню строк — отдельная ветка, см. `fs_pane_list`.
+fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
+    let over = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| win_rect.contains(p));
+    if !over || ctx.wants_keyboard_input() {
+        return;
+    }
+    let mut refresh = false;
+    let mut rename = false;
+    let mut del = false;
+    let mut esc = false;
+    let mut up = false;
+    let mut down = false;
+    ctx.input_mut(|i| {
+        refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
+        rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
+        del = i.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
+        esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+        down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+    });
+
+    if refresh {
+        fs_reload(fs); // занятость проверяет `fs_spawn`, статус сам скажет
+    }
+    if esc {
+        // Снимает и выделение, и метку удаления — как «Отмена» в Windows.
+        fs.sel = None;
+        fs.confirm = None;
+    }
+    if rename {
+        if let Some(name) = fs.sel.clone() {
+            fs.input = name.clone();
+            fs.status = format!("Новое имя для «{}» — в строке ввода, затем «→ Переименовать».", name);
+            fs.failed = false;
+        }
+    }
+    if del {
+        fs_delete_key(fs);
+    }
+    if up || down {
+        fs_sel_move(fs, if up { -1 } else { 1 });
+    }
+}
+
+/// Delete — та же двухступенчатость, что у кнопки «✕ Удалить»: песочницы нет,
+/// и один щелчок не должен уносить дерево. Первый вызов метит цель (и красит
+/// кнопку в «✓ Точно …»), второй — выполняет. Отмена — Esc или смена выделения.
+fn fs_delete_key(fs: &mut FsExplorer) {
+    let sel = match &fs.sel {
+        Some(n) => n.clone(),
+        None => return,
+    };
+    if fs.confirm.as_deref() == Some(sel.as_str()) {
+        fs.confirm = None;
+        let path = fs_join(&fs.path, &sel);
+        fs_spawn(fs, Request::FsDelete { path }, FsKind::Mutating { clear_sel: true });
+    } else if !fs.busy {
+        fs.confirm = Some(sel.clone());
+        fs.status = format!("Delete ещё раз — удалить «{}».", sel);
+        fs.failed = false;
+    }
+}
+
+/// Перенос выделения по **показанному** виду, а не по `entries`: порядок
+/// решает сортировка, а выделение живёт в том, что человек сейчас видит.
+/// Нет выделения — стрелки встают на крайний элемент (↑ — на последний).
+fn fs_sel_move(fs: &mut FsExplorer, dir: i32) {
+    if fs.view.is_empty() {
+        return;
+    }
+    let last = fs.view.len() - 1;
+    let cur = fs
+        .view
+        .iter()
+        .position(|e| fs.sel.as_deref() == Some(e.name.as_str()));
+    let next = match cur {
+        None => if dir < 0 { last } else { 0 },
+        Some(i) => (i as i32 + dir).clamp(0, last as i32) as usize,
+    };
+    let name = fs.view[next].name.clone();
+    if fs.sel.as_deref() != Some(name.as_str()) {
+        // Смена выделения снимает метку удаления — иначе второй Delete стёр бы
+        // уже другую цель (та же правило, что в `fs_row_actions`).
+        fs.confirm = None;
+        fs.sel = Some(name);
+        fs.scroll_to_sel = true;
+    }
+}
+
 // ─── Оформление списка: колонки и формат ───────────────────────────────────
 
 /// Ширина строки списка: у `LIST_W` уходит полоса прокрутки.
@@ -489,25 +728,29 @@ fn fs_row_width() -> f32 {
     LIST_W - LIST_GUTTER
 }
 
-/// Правые края колонок «Размер» и «Изменён» внутри строки шириной `w`.
+/// Правые края колонок «Тип», «Размер» и «Изменён» внутри строки шириной `w`.
 /// Шапка и строки пользуются одной функцией, иначе заголовки разъедутся.
-fn fs_cols(w: f32) -> (f32, f32) {
-    (w - COL_DATE_W - 4.0, w - 4.0)
+/// Колонки идут вплотную (как в «Проводнике»): дата упирается в `w - 4`,
+/// размер — в начало даты, тип — в начало размера.
+fn fs_cols(w: f32) -> (f32, f32, f32) {
+    let date = w - 4.0;
+    let size = date - COL_DATE_W;
+    let ty = size - COL_SIZE_W;
+    (ty, size, date)
 }
 
-/// Сколько влезает в колонку имени: от левого края до начала «Размер».
+/// Сколько влезает в колонку имени: от левого края до начала «Тип» (6 px
+/// воздуха между колонками, как было между именем и размером).
 fn fs_name_end(w: f32) -> f32 {
-    fs_cols(w).0 - COL_SIZE_W - 6.0
+    fs_cols(w).0 - COL_TYPE_W - 6.0
 }
 
-fn fs_fmt_size(e: &FsEntry) -> String {
-    if e.is_dir {
-        return String::from("—");
-    }
+/// Свободно/всего в байтах → «14 Б» / «1.4 КБ» / «3.2 ГБ».
+fn fs_bytes(b: u64) -> String {
     const K: f64 = 1024.0;
-    let b = e.size as f64;
+    let b = b as f64;
     if b < K {
-        format!("{} Б", e.size)
+        format!("{} Б", b as u64)
     } else if b < K * K {
         format!("{:.1} КБ", b / K)
     } else if b < K * K * K {
@@ -517,14 +760,51 @@ fn fs_fmt_size(e: &FsEntry) -> String {
     }
 }
 
-/// Дата изменения как в «Проводнике»: `19.10.2026 14:32`, локальное время.
-fn fs_fmt_date(unix: u64) -> String {
-    if unix == 0 {
+/// Колонка «Размер». У диска это **свободное** место — на уровне «Этот
+/// компьютер» у записи нет «размера», а свободно именно то, за чем смотрят.
+fn fs_fmt_size(e: &FsEntry) -> String {
+    if e.is_drive() && e.total > 0 {
+        return fs_bytes(e.free);
+    }
+    if e.is_dir {
+        return String::from("—");
+    }
+    fs_bytes(e.size)
+}
+
+/// Колонка «Изменён»: `19.10.2026 14:32`, локальное время.
+///
+/// У диска даты изменения нет, поэтому там — файловая система (`NTFS` …):
+/// колонка пустой осталась бы, а ФС в «Проводнике» есть в свойствах тома.
+fn fs_fmt_date(e: &FsEntry) -> String {
+    if e.is_drive() {
+        return e.fs_type.clone();
+    }
+    if e.mtime == 0 {
         return String::new();
     }
-    chrono::DateTime::from_timestamp(unix as i64, 0)
+    chrono::DateTime::from_timestamp(e.mtime as i64, 0)
         .map(|d| d.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string())
         .unwrap_or_default()
+}
+
+/// Колонка «Тип» — подписи как в «Проводнике»: «Папка», «TXT-файл», «Файл».
+/// Диски подписываются по Win32-типу ([`FsEntry::drive_kind`]).
+fn fs_fmt_type(e: &FsEntry) -> String {
+    if e.is_drive() {
+        return String::from(e.drive_kind());
+    }
+    if e.is_dir {
+        return String::from("Папка");
+    }
+    match e.name.rsplit_once('.') {
+        // Длинное «расширение» — скорее всего точка в середине имени, а не
+        // тип: такое «PDF-ДОКУМЕНТ-ЕЩЁ-ЧТО-ТО» в колонку не годится.
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 8 => {
+            format!("{}-файл", ext.to_ascii_uppercase())
+        }
+        _ => String::from("Файл"),
+    }
 }
 
 // ─── Четыре ряда окна ──────────────────────────────────────────────────────
@@ -594,11 +874,30 @@ fn fs_row_path(ui: &mut egui::Ui, fs: &mut FsExplorer) {
             {
                 reload = true;
             }
+            // Строка адреса — как в «Проводнике»: набранный путь уходит в ядро
+            // по Enter. Сверяем с `current_path()` (канонический путь без `\\?\`),
+            // а не с `fs.path`: сравнивать с префиксной формой запрещено.
+            let addr = ui.add(
+                egui::TextEdit::singleline(&mut fs.addr)
+                    .hint_text("путь — Enter")
+                    .desired_width(200.0),
+            );
+            if addr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let target = fs.addr.trim().to_string();
+                if !target.is_empty() && target != fs.current_path() {
+                    go = Some(target);
+                }
+            }
+            // «Вид → Скрытые элементы» из Windows: тумблер пересобирает только
+            // локальный вид — ядро и так прислало всё, фильтрация не его дело.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.colored_label(
-                    egui::Color32::from_rgb(130, 130, 135),
-                    "двойной клик — открыть",
-                );
+                let resp = ui.checkbox(&mut fs.show_hidden, egui::RichText::new("скрытые").size(11.0));
+                if resp.changed() {
+                    fs_rebuild_view(fs);
+                    let status = fs_counts(fs);
+                    fs.status = status;
+                    fs.failed = false;
+                }
             });
         },
     );
@@ -746,36 +1045,101 @@ fn fs_ask_ai_prefill(fs: &FsExplorer) -> String {
 }
 
 /// Шапка колонок списка. Рисуется отдельно от строк и не прокручивается —
-/// иначе после десятой записи было бы непонятно, где размер, а где дата.
-fn fs_list_header(ui: &mut egui::Ui, w: f32) {
+/// иначе после десятой записи было бы непонятно, где тип, а где дата.
+///
+/// Колонки кликабельны, как в «Проводнике»: первый клик — по возрастанию,
+/// повторный — по убыванию; активная помечена стрелкой. Сортировка меняет
+/// только локальный `view` ([`fs_rebuild_view`]) — ответ ядра не трогается.
+fn fs_list_header(ui: &mut egui::Ui, fs: &mut FsExplorer) {
+    let w = fs_row_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, HEADER_H), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(38, 38, 44));
-    let (size_x, date_x) = fs_cols(w);
+    let (ty_x, size_x, date_x) = fs_cols(w);
     let cy = rect.center().y;
     let font = egui::FontId::proportional(10.0);
-    let color = egui::Color32::from_rgb(160, 160, 168);
-    painter.text(
-        rect.left_center() + egui::vec2(6.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        "Имя",
-        font.clone(),
-        color,
-    );
-    painter.text(
-        egui::pos2(size_x, cy),
-        egui::Align2::RIGHT_CENTER,
-        "Размер",
-        font.clone(),
-        color,
-    );
-    painter.text(
-        egui::pos2(date_x, cy),
-        egui::Align2::RIGHT_CENTER,
-        "Изменён",
-        font,
-        color,
-    );
+    // Зоны клика совпадают с колонками текста в строках (`fs_cols`), имя —
+    // от края до `fs_name_end` плюс 6 px воздуха до «Тип».
+    let cells = [
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top()),
+                egui::pos2(fs_name_end(w) + 6.0, rect.bottom()),
+            ),
+            "Имя",
+            SORT_NAME,
+            rect.left() + 6.0,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(ty_x - COL_TYPE_W, rect.top()),
+                egui::pos2(ty_x, rect.bottom()),
+            ),
+            "Тип",
+            SORT_TYPE,
+            ty_x,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(size_x - COL_SIZE_W, rect.top()),
+                egui::pos2(size_x, rect.bottom()),
+            ),
+            "Размер",
+            SORT_SIZE,
+            size_x,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(date_x - COL_DATE_W, rect.top()),
+                egui::pos2(date_x, rect.bottom()),
+            ),
+            "Изменён",
+            SORT_DATE,
+            date_x,
+        ),
+    ];
+    let mut clicked: Option<u8> = None;
+    for (r, title, col, anchor) in cells {
+        let resp = ui.interact(r, ui.id().with(("fs_hdr", col)), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, 3.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+        }
+        if resp.clicked() {
+            clicked = Some(col);
+        }
+        let active = fs.sort_col == col;
+        let color = if active {
+            egui::Color32::from_rgb(226, 226, 234)
+        } else {
+            egui::Color32::from_rgb(160, 160, 168)
+        };
+        let text = match (active, fs.sort_desc) {
+            (true, false) => format!("{} ▲", title),
+            (true, true) => format!("{} ▼", title),
+            _ => title.to_string(),
+        };
+        let align = if col == SORT_NAME {
+            egui::Align2::LEFT_CENTER
+        } else {
+            egui::Align2::RIGHT_CENTER
+        };
+        let pos = if col == SORT_NAME {
+            egui::pos2(r.left() + 6.0, cy)
+        } else {
+            egui::pos2(anchor, cy)
+        };
+        painter.text(pos, align, text, font.clone(), color);
+    }
+    if let Some(col) = clicked {
+        if fs.sort_col == col {
+            fs.sort_desc = !fs.sort_desc;
+        } else {
+            fs.sort_col = col;
+            fs.sort_desc = false;
+        }
+        fs_rebuild_view(fs);
+    }
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 60, 66)),
@@ -800,19 +1164,23 @@ fn fs_panes(ui: &mut egui::Ui, fs: &mut FsExplorer) {
     );
 }
 
-/// Список записей текущего каталога: колонки «Имя / Размер / Изменён».
+/// Список записей текущего каталога: колонки «Имя / Тип / Размер / Изменён».
+///
+/// Рисуется не `fs.entries` (что прислало ядро), а `fs.view` — отфильтрованный
+/// и отсортированный вариант; пересборка в [`fs_rebuild_view`], состояние —
+/// клики по шапке и чекбокс «скрытые».
 ///
 /// Строка — один прямоугольник, а не `selectable_label`: так колонки справа
 /// выравниваются по правому краю, а не едут за длинным именем. Двойной клик
 /// откладывается до конца цикла: `fs_enter`/`fs_open_file` берут
-/// `&mut FsExplorer` целиком, а цикл держит на `entries` заимствование.
+/// `&mut FsExplorer` целиком, а цикл держит на `view` заимствование.
 fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
     let w = fs_row_width();
     ui.allocate_ui_with_layout(
         egui::vec2(LIST_W, PANE_H),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
-            fs_list_header(ui, w);
+            fs_list_header(ui, fs);
             egui::ScrollArea::vertical()
                 .id_source("fs_list")
                 .max_width(LIST_W)
@@ -822,7 +1190,14 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         let mut enter: Option<String> = None;
                         let mut open: Option<String> = None;
-                        for e in &fs.entries {
+                        // Пункты контекстного меню — их применяет цикл уже
+                        // **после** строки: любое действие берёт `&mut fs`
+                        // целиком, а цикл держит на `view` заимствование.
+                        let mut m_rename: Option<String> = None;
+                        let mut m_delete: Option<String> = None;
+                        let mut m_copy: Option<String> = None;
+                        let mut m_ai: Option<String> = None;
+                        for e in &fs.view {
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(w, LIST_ROW_H),
                                 egui::Sense::click(),
@@ -841,26 +1216,56 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                     egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
                                 );
                             }
+                            // Стрелка ↑/↓ перенесла выделение — строка могла
+                            // уехать за край кадра: просим ScrollArea доскроллить
+                            // её внутрь (только для строк: клик по видимой строке
+                            // прыжка не заслуживает, поэтому флаг и сбрасывается).
+                            if selected && fs.scroll_to_sel {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                                fs.scroll_to_sel = false;
+                            }
+
+                            // Скрытые/системные (видны, потому что человек их
+                            // включил) приглушаются — как полупрозрачные иконки
+                            // в «Проводнике»: видно, но не кричит.
+                            let name_color = if e.is_secret() {
+                                egui::Color32::from_rgb(140, 140, 150)
+                            } else {
+                                egui::Color32::from_rgb(224, 224, 230)
+                            };
 
                             // Имя — с обрезкой по колонке: длинное имя не должен
-                            // заезжать под «Размер», как и в «Проводнике».
+                            // заезжать под «Тип», как и в «Проводнике».
                             let name_rect = egui::Rect::from_min_max(
                                 egui::pos2(rect.left() + 4.0, rect.top()),
                                 egui::pos2(fs_name_end(w), rect.bottom()),
                             );
                             let glyph = if e.is_dir { "▸" } else { "·" };
+                            // У диска к `C:\` дописывается метка тома — так же
+                            // «Этот компьютер» показывает «Локальный диск (С:)».
+                            let mut text = format!("{} {}", glyph, e.name);
+                            if e.is_drive() && !e.label.is_empty() {
+                                text = format!("{} — {}", text, e.label);
+                            }
                             ui.painter().with_clip_rect(name_rect).text(
                                 name_rect.left_center(),
                                 egui::Align2::LEFT_CENTER,
-                                format!("{} {}", glyph, e.name),
+                                text,
                                 egui::FontId::proportional(12.0),
-                                egui::Color32::from_rgb(224, 224, 230),
+                                name_color,
                             );
 
                             let cy = rect.center().y;
-                            let (size_x, date_x) = fs_cols(w);
+                            let (ty_x, size_x, date_x) = fs_cols(w);
                             let dim = egui::Color32::from_rgb(168, 168, 176);
                             let font = egui::FontId::proportional(10.0);
+                            ui.painter().text(
+                                egui::pos2(ty_x, cy),
+                                egui::Align2::RIGHT_CENTER,
+                                fs_fmt_type(e),
+                                font.clone(),
+                                dim,
+                            );
                             ui.painter().text(
                                 egui::pos2(size_x, cy),
                                 egui::Align2::RIGHT_CENTER,
@@ -871,10 +1276,54 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             ui.painter().text(
                                 egui::pos2(date_x, cy),
                                 egui::Align2::RIGHT_CENTER,
-                                fs_fmt_date(e.mtime),
+                                fs_fmt_date(e),
                                 font,
                                 dim,
                             );
+
+                            // Полоса свободного места под именем диска — фирменный
+                            // приём «Этот компьютер»: доля **свободного** места,
+                            // зелёная, пока хватает, желтеет и краснеет к концу.
+                            if e.is_drive() && e.total > 0 {
+                                let frac = (e.free as f64 / e.total as f64).clamp(0.0, 1.0) as f32;
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + 4.0, rect.bottom() - 3.0),
+                                    egui::pos2(fs_name_end(w) - 4.0, rect.bottom() - 1.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar, 1.0, egui::Color32::from_rgb(58, 58, 66));
+                                let fill = egui::Rect::from_min_max(
+                                    bar.min,
+                                    egui::pos2(bar.left() + bar.width() * frac, bar.bottom()),
+                                );
+                                let color = if frac > 0.5 {
+                                    egui::Color32::from_rgb(86, 175, 80)
+                                } else if frac > 0.2 {
+                                    egui::Color32::from_rgb(240, 190, 60)
+                                } else {
+                                    egui::Color32::from_rgb(230, 90, 70)
+                                };
+                                ui.painter().rect_filled(fill, 1.0, color);
+                            }
+
+                            // Диск приносит в подсказку всё сразу: вид, ФС и обе
+                            // цифры — по отдельным колонкам им не уместиться.
+                            let resp = if e.is_drive() && e.total > 0 {
+                                let fst = if e.fs_type.is_empty() {
+                                    String::from("ФС неизвестна")
+                                } else {
+                                    e.fs_type.clone()
+                                };
+                                resp.on_hover_text(format!(
+                                    "{} · {} · свободно {} из {}",
+                                    e.drive_kind(),
+                                    fst,
+                                    fs_bytes(e.free),
+                                    fs_bytes(e.total),
+                                ))
+                            } else {
+                                resp
+                            };
 
                             if resp.clicked() {
                                 // Смена выделения снимает метку «Удалить» —
@@ -883,6 +1332,9 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                     fs.confirm = None;
                                 }
                                 fs.sel = Some(e.name.clone());
+                                // Клик — по строке и так видимой; доскролла
+                                // не просим, иначе список дёрнулся бы к центру.
+                                fs.scroll_to_sel = false;
                             }
                             if resp.double_clicked() {
                                 if e.is_dir {
@@ -891,6 +1343,39 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                     open = Some(e.name.clone());
                                 }
                             }
+
+                            // Контекстное меню строки — как в «Проводнике».
+                            // `clicked()` в egui — только левая кнопка, так что
+                            // правый клик выделение не трогает: пункты работают
+                            // по имени той строки, над которой меню открылось.
+                            // Переименование/удаление диску не предлагаем — ядро
+                            // корень диска и так не тронет, а в меню это видно
+                            // как сломанная функция.
+                            resp.context_menu(|ui| {
+                                if ui.button("Открыть").clicked() {
+                                    if e.is_dir {
+                                        enter = Some(e.name.clone());
+                                    } else {
+                                        open = Some(e.name.clone());
+                                    }
+                                }
+                                if !e.is_drive() && ui.button("Переименовать").clicked() {
+                                    m_rename = Some(e.name.clone());
+                                }
+                                ui.separator();
+                                if ui.button("Копировать путь").clicked() {
+                                    m_copy = Some(e.name.clone());
+                                }
+                                if ui.button("Спросить ИИ").clicked() {
+                                    m_ai = Some(e.name.clone());
+                                }
+                                if !e.is_drive() {
+                                    ui.separator();
+                                    if ui.button("✕ Удалить").clicked() {
+                                        m_delete = Some(e.name.clone());
+                                    }
+                                }
+                            });
                         }
                         if let Some(d) = enter {
                             fs_enter(fs, &d);
@@ -904,6 +1389,39 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             } else {
                                 fs_launch_external(fs, &f);
                             }
+                        }
+                        // Пункты контекстного меню — здесь же, после цикла.
+                        if let Some(name) = m_rename {
+                            fs.input = name.clone();
+                            fs.status = format!(
+                                "Новое имя для «{}» — в строке ввода, затем «→ Переименовать».",
+                                name
+                            );
+                            fs.failed = false;
+                        }
+                        if let Some(name) = m_delete {
+                            // Тот же порядок «в два шага», что у кнопки: меню
+                            // только метит цель (и красит кнопку), подтверждает
+                            // уже сама кнопка — см. `fs_row_actions`.
+                            fs.sel = Some(name.clone());
+                            fs.confirm = Some(name.clone());
+                            fs.status = format!(
+                                "«✕ Удалить» подтвердит удаление «{}» — нажмите ещё раз.",
+                                name
+                            );
+                            fs.failed = false;
+                        }
+                        if let Some(name) = m_copy {
+                            let path = fs_join(&fs.path, &name);
+                            // Буфер обмена — через `PlatformOutput`: egui отдаст
+                            // его системе после кадра, вставлять нечем.
+                            ui.ctx().output_mut(|o| o.copied_text = path.clone());
+                            fs.status = format!("Путь скопирован: {}", path);
+                            fs.failed = false;
+                        }
+                        if let Some(name) = m_ai {
+                            let full = fs_pretty(Path::new(&fs_join(&fs.path, &name)));
+                            fs.ask_ai = Some(format!("Расскажи про {}", full));
                         }
                     });
                 });
@@ -960,19 +1478,29 @@ fn fs_pane_editor(ui: &mut egui::Ui, fs: &mut FsExplorer) {
 }
 
 /// Строка статуса: зелёный на успехе, красный на ошибку ядра, ⏳ пока в полёте.
+/// Справа — подсказки, которые раньше занимали место в строке пути: теперь там
+/// адресная строка, а горизонтали у статуса хватает даже на две подписи.
 fn fs_row_status(ui: &mut egui::Ui, fs: &mut FsExplorer) {
     ui.separator();
-    let color = if fs.failed {
-        egui::Color32::from_rgb(255, 96, 96)
-    } else {
-        egui::Color32::from_rgb(0, 220, 90)
-    };
-    let text = if fs.busy {
-        format!("⏳ {}", fs.status)
-    } else {
-        fs.status.clone()
-    };
-    ui.colored_label(color, text);
+    ui.horizontal(|ui| {
+        let color = if fs.failed {
+            egui::Color32::from_rgb(255, 96, 96)
+        } else {
+            egui::Color32::from_rgb(0, 220, 90)
+        };
+        let text = if fs.busy {
+            format!("⏳ {}", fs.status)
+        } else {
+            fs.status.clone()
+        };
+        ui.colored_label(color, text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.colored_label(
+                egui::Color32::from_rgb(130, 130, 135),
+                "двойной клик — открыть · ПКМ — меню · F5 обновить · F2 имя · Del удалить · Esc снять · Enter в адресе — перейти",
+            );
+        });
+    });
 }
 
 impl VanguardOSApp {
@@ -1021,6 +1549,12 @@ impl VanguardOSApp {
         }
 
         self.windows.explorer.show(ctx, |ui| {
+            // Клавиши — **до** отрисовки рядов: `consume_key` убирает событие из
+            // очереди раньше, чем его увидит TextEdit адресной строки (тот же
+            // приём, что в `document_keys`). Прямо здесь, пока `ui` цел: функции
+            // нужен прямоугольник окна, а он известен до первой строки.
+            let win_rect = ui.max_rect();
+            fs_keys(ctx, &mut self.fs, win_rect);
             // Каждый ряд ниже — свободная функция, заимствующая только `self.fs`:
             // замыкание не дотягивается до `self` целиком, иначе оно пересеклось бы
             // с уже взятым `self.windows.explorer` (см. шапку модуля).
@@ -1045,4 +1579,172 @@ impl VanguardOSApp {
 fn fs_reload_result(fs: &mut FsExplorer) -> bool {
     let path = fs.path.clone();
     fs_spawn(fs, Request::FsList { path }, FsKind::Listing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vanguard_os_lib::ipc::{FS_ATTR_HIDDEN, FS_ATTR_SYSTEM};
+
+    /// Запись-конструктор: тестам важны имя, флаги и ключи сортировки.
+    fn e(name: &str, is_dir: bool, size: u64, mtime: u64, attrs: u32) -> FsEntry {
+        FsEntry {
+            name: String::from(name),
+            is_dir,
+            size,
+            mtime,
+            attrs,
+            ..FsEntry::default()
+        }
+    }
+
+    /// Имена в порядке вида — чтобы сравнивать список строк, а не структуры.
+    fn names(v: &[FsEntry]) -> Vec<&str> {
+        v.iter().map(|x| x.name.as_str()).collect()
+    }
+
+    /// Фильтр «скрытые» обязан прятать и HIDDEN, и SYSTEM (так делает Windows),
+    /// но **считать** спрятанное — всегда, иначе статусная строка соврала бы,
+    /// что объектов ровно столько, сколько видно.
+    #[test]
+    fn view_filters_secrets_and_counts_them() {
+        let list = vec![
+            e("a.txt", false, 1, 0, 0),
+            e("desktop.ini", false, 2, 0, FS_ATTR_HIDDEN),
+            e("SYSTEM", true, 0, 0, FS_ATTR_SYSTEM),
+        ];
+        let (view, hidden) = fs_build_view(&list, false, SORT_NAME, false);
+        assert_eq!(hidden, 2);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].name, "a.txt");
+
+        let (view, hidden) = fs_build_view(&list, true, SORT_NAME, false);
+        assert_eq!(view.len(), 3, "включённый фильтр показывает всё");
+        assert_eq!(hidden, 2, "счётчик спрятанного не зависит от фильтра");
+    }
+
+    /// Директории первыми **при любой** колонке и направлении: переворот
+    /// по убыванию меняет порядок внутри группы, но не кидает файлы наверх.
+    #[test]
+    fn view_keeps_dirs_first_when_sorted_by_size_desc() {
+        let list = vec![
+            e("big.txt", false, 999, 0, 0),
+            e("empty_dir", true, 0, 0, 0),
+            e("mid.txt", false, 50, 0, 0),
+        ];
+        let (view, _) = fs_build_view(&list, false, SORT_SIZE, true);
+        let names: Vec<&str> = view.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["empty_dir", "big.txt", "mid.txt"]);
+    }
+
+    #[test]
+    fn view_sorts_by_size_and_date() {
+        let list = vec![
+            e("a", false, 5, 100, 0),
+            e("b", false, 9, 300, 0),
+            e("c", false, 7, 200, 0),
+        ];
+        let (by_size, _) = fs_build_view(&list, false, SORT_SIZE, false);
+        assert_eq!(names(&by_size), vec!["a", "c", "b"]);
+        let (by_date, _) = fs_build_view(&list, false, SORT_DATE, true);
+        assert_eq!(names(&by_date), vec!["b", "c", "a"]);
+    }
+
+    /// Имя сравнивается без регистра (как у ядра), а `desc` переворачивает
+    /// только порядок внутри групп — см. [`fs_build_view`].
+    #[test]
+    fn view_sorts_names_case_insensitive() {
+        let list = vec![e("B.txt", false, 1, 0, 0), e("a.txt", false, 2, 0, 0)];
+        let (asc, _) = fs_build_view(&list, false, SORT_NAME, false);
+        assert_eq!(names(&asc), vec!["a.txt", "B.txt"]);
+        let (desc, _) = fs_build_view(&list, false, SORT_NAME, true);
+        assert_eq!(names(&desc), vec!["B.txt", "a.txt"]);
+    }
+
+    /// Пустой каталог после фильтра — не ошибка и не пустой `hidden`.
+    #[test]
+    fn view_handles_empty_and_all_hidden() {
+        let (view, hidden) = fs_build_view(&[], false, SORT_NAME, false);
+        assert!(view.is_empty());
+        assert_eq!(hidden, 0);
+
+        let only_secret = vec![e("desktop.ini", false, 1, 0, FS_ATTR_HIDDEN)];
+        let (view, hidden) = fs_build_view(&only_secret, false, SORT_NAME, false);
+        assert!(view.is_empty());
+        assert_eq!(hidden, 1);
+    }
+
+    /// Стрелки ходят по показанному **виду** (после сортировки и фильтра),
+    /// клампятся на краях, а без выделения встают на крайний элемент.
+    #[test]
+    fn arrows_move_selection_over_the_view() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![
+            e("a", false, 0, 0, 0),
+            e("b", false, 0, 0, 0),
+            e("c", false, 0, 0, 0),
+        ];
+        fs_rebuild_view(&mut fs);
+
+        fs_sel_move(&mut fs, 1);
+        assert_eq!(fs.sel.as_deref(), Some("a"), "без выделения — на первый элемент");
+        assert!(fs.scroll_to_sel, "новая строка должна доскроллиться в кадр");
+        fs_sel_move(&mut fs, 1);
+        assert_eq!(fs.sel.as_deref(), Some("b"));
+        fs.scroll_to_sel = false;
+        fs_sel_move(&mut fs, -1);
+        assert_eq!(fs.sel.as_deref(), Some("a"));
+        fs_sel_move(&mut fs, -1);
+        assert_eq!(fs.sel.as_deref(), Some("a"), "упёрлись в начало");
+        fs_sel_move(&mut fs, 1);
+        fs_sel_move(&mut fs, 1);
+        fs_sel_move(&mut fs, 1);
+        assert_eq!(fs.sel.as_deref(), Some("c"), "упёрлись в конец");
+    }
+
+    /// Delete — две ступени (песочницы нет): первый только метит цель, и
+    /// смена выделения метку снимает — иначе второй Delete стёр бы уже
+    /// другую строку. Второй шаг здесь **не** гоняется намеренно: он уходит
+    /// `fs_spawn`'ом в ядро, а юнит-тест не должен стучаться по сокету.
+    #[test]
+    fn delete_key_needs_two_presses_and_disarms_on_move() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![e("victim.txt", false, 1, 0, 0), e("other.txt", false, 2, 0, 0)];
+        fs_rebuild_view(&mut fs);
+        fs.sel = Some(String::from("victim.txt"));
+
+        fs_delete_key(&mut fs);
+        assert_eq!(fs.confirm.as_deref(), Some("victim.txt"), "первый Delete только метит");
+        assert!(fs.pending.is_none(), "и ничего не отправляет");
+
+        // Вид отсортирован по имени: other(0) < victim(1), значит назад.
+        fs_sel_move(&mut fs, -1);
+        assert_eq!(fs.sel.as_deref(), Some("other.txt"));
+        assert!(fs.confirm.is_none(), "смена выделения снимает метку");
+    }
+
+    /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.
+    #[test]
+    fn fmt_columns_cover_folders_files_and_drives() {
+        assert_eq!(fs_fmt_type(&e("src", true, 0, 0, 0)), "Папка");
+        assert_eq!(fs_fmt_type(&e("notes.TXT", false, 0, 0, 0)), "TXT-файл");
+        assert_eq!(fs_fmt_type(&e("README", false, 0, 0, 0)), "Файл");
+        // «Расширение» длиннее 8 символов — это не тип файла, а точка в имени:
+        // колонка не должна несть трёхсловный бред.
+        assert_eq!(fs_fmt_type(&e("archive.tar.longextract", false, 0, 0, 0)), "Файл");
+
+        let drive = FsEntry {
+            name: String::from("C:\\"),
+            is_dir: true,
+            free: 1024 * 1024,
+            total: 4 * 1024 * 1024,
+            fs_type: String::from("NTFS"),
+            ..FsEntry::default()
+        };
+        assert!(drive.is_drive());
+        assert_eq!(fs_fmt_size(&drive), "1.0 МБ", "у диска — свободное место");
+        assert_eq!(fs_fmt_date(&drive), "NTFS", "у диска вместо даты — ФС");
+        assert_eq!(fs_fmt_type(&drive), "Диск", "dtype=0 — «Диск», не паника");
+        assert_eq!(fs_fmt_size(&e("p", true, 0, 0, 0)), "—", "папка без размера");
+    }
 }

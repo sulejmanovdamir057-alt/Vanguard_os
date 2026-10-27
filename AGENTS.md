@@ -69,7 +69,7 @@ only the *file layout* changed, and `vanguard_core.exe` still exists for `vg cor
   instead of calling cargo by hand.** One call kills the stray `vanguard_os`/`vanguard_core` (they lock
   `target\debug\*.exe`), runs cargo with stdout/stderr redirected to files, prints every
   `error`/`warning:` line plus the elapsed time, and exits **truthfully** (0 = clean, 1 = findings).
-  `all` is the pre-commit gate: check + build + `tools\fs_smoke.ps1` (46 checks against the core
+  `all` is the pre-commit gate: check + build + `tools\fs_smoke.ps1` (52 checks against the core
   over raw TCP), ~10 s warm. `run` and `core` build first and then start the binary with the repo
   root as CWD — remember the CWD rules below. `-keep` skips the kill step when the app must stay
   open.
@@ -316,6 +316,9 @@ Layout follows the process split — engine in the lib, GUI in the shell binary:
   the two panes live inside `fs_panes`) over two shared ones (`fs_named_input`, `fs_btn_create`).
   There is no `fs_apply` any more: **no `Fs*` call runs on the UI thread**, so the old
   `match fs_call { Ok => reload, Err => status }` became `fs_spawn` + `fs_drain`.
+  The Windows-like rework (2026-10-27) added the `view`/`sort`/`hidden` state machine
+  (`fs_build_view`/`fs_rebuild_view`, unit-tested), `fs_keys` (F5/F2/Delete/Esc/arrows),
+  the row context menu and the address line — see its own section below.
   - **It is a child module of `app`, not a sibling:** `mod fs_explorer;` is declared *inside*
     `app.rs`, which resolves to `src/app/fs_explorer.rs`. Private fields of `VanguardOSApp` are
     visible only in the declaring module **and its descendants**, so a sibling registered in
@@ -552,6 +555,23 @@ The shell side of the feature is background now: `fs_spawn` puts every `Fs*` cal
 thread and `VanguardOSApp::fs_drain` reads the reply back — see the `bg_tasks` invariant in the
 IPC section above.
 
+### Windows-like rework (2026-10-27) — hidden files, sorting, Type column, address line, menu
+
+The wire grew (`FsEntry` below), and the window grew around it. Split of responsibility, which
+is the thing to preserve when touching any of it:
+
+| piece | where | behavior |
+|---|---|---|
+| drive info (Win32) | `bin/core.rs` | hand-declared `extern "system"` FFI to **kernel32** — `GetDriveTypeW`, `GetVolumeInformationW` (label + FS type), `GetDiskFreeSpaceExW` (free/total) in `fs_drive_info`. No `winapi`/`windows-sys` in the tree: crates.io is unreachable (403) and nothing is in the local cargo cache. Any of the three may fail silently — the drive row is still served, only its numbers stay empty |
+| file attributes | `bin/core.rs::fs_attrs` | **not** FFI: std already gives them on Windows via `MetadataExt::file_attributes()`. Populated per entry in `fs_list` |
+| wire | `ipc.rs` | `FsEntry` + `attrs`/`label`/`dtype`/`free`/`total`/`fs_type`, all `#[serde(default)]` (old core must keep parsing); constants `FS_ATTR_HIDDEN`/`FS_ATTR_SYSTEM`/`DRIVE_*`; helpers `is_secret`/`is_drive`/`drive_kind` |
+| hidden filter + sorting | `fs_explorer.rs` | **UI state, never IPC**: the core always lists everything (`dir /a`-style) and always pre-sorts dirs-first. `FsExplorer::view` = `entries` after `fs_build_view(show_hidden, sort_col, sort_desc)` — rebuilt on a new listing, a header click or the «скрытые» checkbox, **not** per frame (a per-frame sort would lowercase every name on every repaint). Status line counts what the filter hides (`"N объектов, ещё M скрытых"`) |
+| columns | `fs_cols`/`fs_fmt_*` | «Имя / Тип / Размер / Изменён»; drives show volume label after `C:\`, free bytes in «Размер», FS type in «Изменён», Win32 kind in «Тип», plus a free-space bar under the name (green → yellow → red at 50 %/20 %) |
+| address line | `fs_row_path` | `fs.addr` mirrors the core's path **only on a reply** (so typing is never clobbered) and reverts to the shown path when navigation fails; Enter navigates — it is not eaten by the desktop's global Enter hotkey because focus inside a TextEdit makes `wants_keyboard_input()` true |
+| row context menu | `fs_pane_list` | `Response::context_menu`: Открыть / Переименовать / Копировать путь / Спросить ИИ / Удалить. `clicked()` in egui is **primary-only**, so a right click never moves the selection; the menu acts on the row it opened over. Drives get no rename/delete (the core would refuse anyway — showing them looks broken) |
+| keys | `fs_keys` | F5 / F2 / Delete / Esc / ↑↓, gated on cursor-over-window **and** `!wants_keyboard_input()` (or Delete would fire while editing the address line), consumed **before** the rows draw. `Enter` deliberately absent — `update()`'s desktop hotkey takes it first |
+| two-step delete | `fs_delete_key` | the button rule extended to the key: first press arms `confirm`, second spawns `FsDelete`; moving the selection disarms. `FsDelete` itself still has no such rule — only the GUI does |
+
 | rule | why it exists |
 |---|---|
 | `..` is rejected **as text, before** `canonicalize()` | canonicalization walks up from the nearest existing prefix, so a `..` peeled off along the way would survive into the result as plain text and the resulting path would not exist |
@@ -570,13 +590,17 @@ otherwise read `\\?\C:\Users\...`); never compare against the pretty string.
 Payload types (`FsEntry`/`FsListing`/`FsFile`) live in `ipc.rs`, not in `core.rs`, because the
 shell deserializes them in `app.rs` — putting them anywhere else would break the "one source of
 truth" rule the same file already states for the wire format. Note `FsListing.entries` arrives
-**pre-sorted** (directories first, then case-insensitive name); the GUI must not re-sort.
+**pre-sorted** (directories first, then case-insensitive name) and that order stays the default:
+the GUI may re-sort only into its own `FsExplorer::view` (clicks on the column header), never by
+rewriting `entries` or asking the core to re-sort.
 
 Two wire-level details worth not "cleaning up":
 
-- `FsEntry.mtime` is `#[serde(default)]`. It was added after the other fields, and
-  `vanguard_core.exe` **outlives** the shell — a not-yet-restarted old core simply omits it, and
+- `FsEntry.mtime` **and every field added by the 2026-10-27 rework** (`attrs`, `label`, `dtype`,
+  `free`, `total`, `fs_type`) are `#[serde(default)]`. The rule is older than those fields, and
+  `vanguard_core.exe` **outlives** the shell — a not-yet-restarted old core simply omits them, and
   a hard requirement would break parsing of the whole listing instead of just one column.
+  `ipc::tests::fs_entry_parses_wire_without_new_fields` is the regression test for exactly that.
 - `FsListing.path` is the core's **canonical** answer and `fs_apply_reply` overwrites the GUI's
   own `fs.path` with it. That is why the breadcrumb bar always names what was really listed
   (register, junctions and doubled slashes get normalised there), and why a failed navigation
@@ -586,8 +610,9 @@ Two wire-level details worth not "cleaning up":
 Smoke test: `%TEMP%\opencode\fs_smoke.ps1` (ASCII-only — PS 5.1 chokes on Cyrillic in a `.ps1`
 here) starts a fresh `vanguard_core.exe` over 8.3 short paths, drives the six original requests
 over raw TCP and parses both JSON levels of `Response::Ok`. It asserts behaviour, not message
-text — the error strings are Russian, so substring matching on them is unreliable. **46 checks,
-last run 2026-10-21, all passing** — virtual root listing drives, `mtime` carried, `..`/relative/
+text — the error strings are Russian, so substring matching on them is unreliable. **52 checks,
+last run 2026-10-27, all passing** — virtual root listing drives, `mtime` **and `attrs`** carried,
+drive rows carrying `total`/`free`/`fs_type`/`dtype`/`label`, `..`/relative/
 blank rejected, drive-root delete and rename refused, `create_new` occupied-name guard, rename
 refusing an occupied target with the victim intact, `FsWrite` still overwriting on the SAVE path,
 and no scratch files left behind. Two PS 5.1 traps it encodes: every `.Count` goes through `@()`
@@ -598,7 +623,7 @@ core's own reply, because `$env:TEMP` is an **8.3 short name** in this environme
 ## Windows-like surface — terminal, apps, devices, drivers, browser (added 2026-10-21)
 
 Five steps that made the fake OS behave like Windows. Rust side is gated by `vg all`
-(check + build + 46/46 smoke, green on 2026-10-21); the browser additionally needs
+(check + build + 52/52 smoke, green on 2026-10-27); the browser additionally needs
 `pip install fastapi uvicorn` (already on this machine) and node only to rebuild `app.js`.
 
 ### Bare terminal commands (`src/core/shell.rs`)

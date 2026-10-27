@@ -358,9 +358,10 @@ impl VanguardWindows {
             // 450×300 осталось от списка одной кнопки.
             apps: VanguardWindow::new("Vanguard App Registry", 540.0, 460.0),
             scripts: VanguardWindow::new("Script Explorer", 620.0, 420.0),
-            // Проводник шире «Скриптов»: у него ещё и строка пути, и панель
-            // действий, и редактор справа.
-            explorer: VanguardWindow::new("Vanguard Explorer", 760.0, 470.0),
+            // Проводник шире «Скриптов»: у него ещё и строка пути с адресной
+            // строкой, и панель действий, и четыре колонки списка, и редактор
+            // справа. 500 на список дают 236 px колонке имени без «Типа».
+            explorer: VanguardWindow::new("Vanguard Explorer", 940.0, 500.0),
             // Кофис, этап 1: 12 столбцов по 64 px (A..L, 46+12·64=814) влезают
             // в 880 без горизонтального скролла, строки виртуализированы.
             sheets: VanguardWindow::new("Vanguard Sheets", 880.0, 640.0),

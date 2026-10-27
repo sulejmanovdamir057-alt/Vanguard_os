@@ -23,20 +23,90 @@ pub const CORE_PORT: u16 = 7331;
 /// (например, для отладки ядра на другой машине — но IPC принципиально локальный).
 pub const CORE_ADDR: &str = "127.0.0.1";
 
+/// `FILE_ATTRIBUTE_*`, которые интересны окну «Файлы».
+///
+/// Биты отдаёт ядро (`GetFileAttributes` через `MetadataExt::file_attributes`),
+/// а фильтрация — на стороне оболочки: ядро перечисляет **всё**, как «dir /a»,
+/// и решение «показывать ли скрытые» живёт в настройке окна, а не в протоколе.
+pub const FS_ATTR_HIDDEN: u32 = 0x2;
+pub const FS_ATTR_SYSTEM: u32 = 0x4;
+
+/// Типы дисков Win32 (`GetDriveTypeW`) — колонка «Тип» уровня «Этот компьютер».
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+pub const DRIVE_CDROM: u32 = 5;
+pub const DRIVE_RAMDISK: u32 = 6;
+
 /// Запись проводника: имя, директория ли это, размер в байтах и дата изменения.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Поля ниже `mtime` — расширение под «Проводник Windows» (атрибуты, данные
+/// диска). Все они с `serde(default)`: `vanguard_core.exe` **переживает**
+/// оболочку, и старое ядро, ещё не перезапущенное, обязано давать разбираемый
+/// ответ — иначе ломался бы не одна колонка, а весь листинг.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FsEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
     /// Дата изменения, секунд от Unix-эпохи; `0` — данных нет. Своя колонка в
     /// списке, как в «Проводнике Windows».
-    ///
-    /// `serde(default)`: поле появилось позже остальных, а `vanguard_core.exe`
-    /// переживает оболочку — старое ядро, ещё не перезапущенное, иначе сломало
-    /// бы разбор ответа целиком, а не только свою колонку.
     #[serde(default)]
     pub mtime: u64,
+    /// Атрибуты Windows (`FILE_ATTRIBUTE_*`); `0` — данных нет. По ним окно
+    /// прячет скрытые/системные записи (см. [`FsEntry::is_secret`]).
+    #[serde(default)]
+    pub attrs: u32,
+    /// Метка тома диска («Мои данные»); пусто у обычных файлов и у диска без
+    /// метки. Только на уровне «Этот компьютер».
+    #[serde(default)]
+    pub label: String,
+    /// Тип диска по Win32 ([`DRIVE_FIXED`] и соседи); `0` — не диск.
+    #[serde(default)]
+    pub dtype: u32,
+    /// Свободно / всего байт — только у дисков: колонка «Размер» на уровне
+    /// «Этот компьютер» показывает свободное место, а полоса под именем —
+    /// его долю.
+    #[serde(default)]
+    pub free: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// Файловая система тома (`NTFS`, `ReFS` …); пусто, если Win32 не ответил.
+    #[serde(default)]
+    pub fs_type: String,
+}
+
+impl FsEntry {
+    /// Скрыта от глаз по умолчанию: атрибут HIDDEN **или** SYSTEM — так же,
+    /// как «Проводник» прячет `desktop.ini` при выключенных «Скрытых элементах».
+    pub fn is_secret(&self) -> bool {
+        self.attrs & (FS_ATTR_HIDDEN | FS_ATTR_SYSTEM) != 0
+    }
+
+    /// Запись уровня «Этот компьютер», то есть диск.
+    ///
+    /// Определяется по **имени** (`C:\`), а не по `total`: даже если Win32-запросы
+    /// статистики молча не прошли, диск остаётся диском и обязан рисоваться как
+    /// диск. Обычный листинг такое имя дать не может — компонента каталога
+    /// содержит слэш, а `:` в именах файлов Windows запрещён. Регистр буквы не
+    /// важен: ядро отдаёт `C:\` в верхнем, но полагаться на это не стоит.
+    pub fn is_drive(&self) -> bool {
+        let b = self.name.as_bytes();
+        b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    }
+
+    /// Вид диска для колонки «Тип» — по типу Win32, словами, как подписывает
+    /// «Проводник». Для не-дисков колонку рисует оболочка ([`FsEntry::is_dir`]).
+    pub fn drive_kind(&self) -> &'static str {
+        match self.dtype {
+            DRIVE_REMOVABLE => "Съёмный диск",
+            DRIVE_FIXED => "Локальный диск",
+            DRIVE_REMOTE => "Сетевой диск",
+            DRIVE_CDROM => "Дисковод",
+            DRIVE_RAMDISK => "Диск RAM",
+            _ => "Диск",
+        }
+    }
 }
 
 /// Список одной директории. Возвращается в тексте [`Response::Ok`].
@@ -46,8 +116,11 @@ pub struct FsListing {
     /// виртуальный уровень «Этот компьютер». Оболочка показывает его в
     /// хлебных крошках и сверяет обратно: ядро — источник истины о пути.
     pub path: String,
-    /// Директории первыми, внутри — по алфавиту: так ядро гарантирует порядок,
-    /// оболочке сортировать нечего. На уровне «Этот компьютер» это диски.
+    /// Директории первыми, внутри — по алфавиту: так ядро гарантирует порядок
+    /// **по умолчанию**. Окно «Файлы» может пересортировать список кликом по
+    /// шапке колонки — это чисто UI-состояние (`FsExplorer::sort_col`), ответ
+    /// ядра не переписывается и обратно не шлётся. На уровне «Этот компьютер»
+    /// это диски.
     pub entries: Vec<FsEntry>,
 }
 
@@ -319,4 +392,71 @@ impl Response {
 /// краткости в `core::main`.
 pub fn core_addr() -> String {
     format!("{}:{}", CORE_ADDR, CORE_PORT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Провод от **старого** ядра: поле `mtime` уже есть, новых нет. Ответ
+    /// обязан разбираться, а новые поля — получить значения по умолчанию.
+    /// Тот же сценарий, что однажды сломался с `mtime`, — поэтому он и
+    /// зафиксирован тестом, а не только док-строкой.
+    #[test]
+    fn fs_entry_parses_wire_without_new_fields() {
+        let old = r#"{"name":"a.txt","is_dir":false,"size":7,"mtime":1700000000}"#;
+        let e: FsEntry = serde_json::from_str(old).expect("старый провод обязан разбираться");
+        assert_eq!(e.name, "a.txt");
+        assert_eq!(e.size, 7);
+        assert_eq!(e.mtime, 1700000000);
+        assert_eq!(e.attrs, 0);
+        assert_eq!(e.dtype, 0);
+        assert_eq!(e.free, 0);
+        assert_eq!(e.total, 0);
+        assert!(e.label.is_empty());
+        assert!(e.fs_type.is_empty());
+    }
+
+    /// Новые поля обязаны и уходить в JSON (иначе оболочка новая + ядро новое
+    /// всё равно получало бы дефолты и фильтр «скрытые» молча ничего не фильтровал).
+    #[test]
+    fn fs_entry_round_trips_new_fields() {
+        let e = FsEntry {
+            name: String::from("desktop.ini"),
+            attrs: FS_ATTR_HIDDEN | FS_ATTR_SYSTEM,
+            ..FsEntry::default()
+        };
+        let json = serde_json::to_string(&e).expect("serialize");
+        let back: FsEntry = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.attrs, FS_ATTR_HIDDEN | FS_ATTR_SYSTEM);
+        assert!(back.is_secret());
+    }
+
+    #[test]
+    fn secret_and_drive_detection() {
+        let mut e = FsEntry { attrs: FS_ATTR_SYSTEM, ..FsEntry::default() };
+        assert!(e.is_secret());
+        e.attrs = FS_ATTR_HIDDEN;
+        assert!(e.is_secret());
+        e.attrs = 0;
+        assert!(!e.is_secret());
+
+        let d = FsEntry { name: String::from("C:\\"), ..FsEntry::default() };
+        assert!(d.is_drive());
+        let lower = FsEntry { name: String::from("z:\\"), ..FsEntry::default() };
+        assert!(lower.is_drive());
+        let f = FsEntry { name: String::from("c.txt"), ..FsEntry::default() };
+        assert!(!f.is_drive());
+        let dir = FsEntry { name: String::from("Windows"), ..FsEntry::default() };
+        assert!(!dir.is_drive());
+    }
+
+    #[test]
+    fn drive_kind_names_the_win32_types() {
+        let mk = |dtype| FsEntry { dtype, ..FsEntry::default() };
+        assert_eq!(mk(DRIVE_FIXED).drive_kind(), "Локальный диск");
+        assert_eq!(mk(DRIVE_REMOVABLE).drive_kind(), "Съёмный диск");
+        assert_eq!(mk(DRIVE_REMOTE).drive_kind(), "Сетевой диск");
+        assert_eq!(mk(0).drive_kind(), "Диск");
+    }
 }

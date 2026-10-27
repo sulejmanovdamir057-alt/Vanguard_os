@@ -3,7 +3,10 @@
 #
 # Drives the vanguard_core Fs* protocol over raw TCP: no GUI, no shell.
 # Verifies the "all drives" rewrite: virtual root, absolute paths, mtime,
-# the .. / relative-path rejections and the drive-root delete/rename guards.
+# the .. / relative-path rejections and the drive-root delete/rename guards,
+# plus the Windows-like extension: attrs on entries and label/fs_type/dtype/
+# free/total on drive rows (GetDriveTypeW / GetVolumeInformationW /
+# GetDiskFreeSpaceExW FFI in the core).
 param(
     # Default = the repo root: this script lives in <repo>\tools.
     [string]$repo = (Split-Path -Parent $PSScriptRoot)
@@ -91,6 +94,17 @@ Check 'virtual root entry is a dir' ($rootObj -and @($rootObj.entries).Count -gt
 Check 'virtual root has no plain names' ($rootObj -and @($rootObj.entries | Where-Object { $_.name -notmatch '^[A-Z]:\\$' }).Count -eq 0) `
     "names: $(($rootObj.entries | ForEach-Object { $_.name }) -join ',')"
 
+# ---- 2b. drive rows carry Win32 info (label/fs/dtype/space) ----------------
+$cdrive = @($rootObj.entries | Where-Object { $_.name -eq 'C:\' })
+$cd = $null
+if ($cdrive.Count -eq 1) { $cd = $cdrive[0] }
+Check 'C drive carries total/free bytes' ($cd -and $cd.total -gt 0 -and $cd.free -gt 0) `
+    "count=$($cdrive.Count) total=$($cd.total) free=$($cd.free)"
+Check 'C drive free fits total' ($cd -and $cd.free -le $cd.total) "free=$($cd.free) total=$($cd.total)"
+Check 'C drive carries fs type' ($cd -and $cd.fs_type -ne '') "fs='$($cd.fs_type)'"
+Check 'C drive carries win32 dtype' ($cd -and $cd.dtype -ge 2) "dtype=$($cd.dtype)"
+Check 'C drive carries label field' ($cd -and ($cd.PSObject.Properties.Name -contains 'label')) "props=$($cd.PSObject.Properties.Name -join ',')"
+
 # ---- 3. a real directory: path echo + mtime --------------------------------
 $win = Invoke-Req @{ cmd = 'fs_list'; path = 'C:\' }
 $winObj = $null
@@ -99,6 +113,7 @@ Check 'C:\ lists' ($win.kind -eq 'ok') "got: $($win | ConvertTo-Json -Compress)"
 Check 'C:\ echoes pretty absolute path' ($winObj -and $winObj.path -eq 'C:\') "path='$($winObj.path)'"
 Check 'C:\ has entries' ($winObj -and @($winObj.entries).Count -gt 0) 'empty'
 Check 'C:\ entries carry mtime' ($winObj -and @($winObj.entries | Where-Object { $_.PSObject.Properties.Name -notcontains 'mtime' }).Count -eq 0) 'no mtime field'
+Check 'C:\ entries carry attrs' ($winObj -and @($winObj.entries | Where-Object { $_.PSObject.Properties.Name -notcontains 'attrs' }).Count -eq 0) 'no attrs field'
 Check 'C:\ dirs come first' ($winObj -and @($winObj.entries)[0].is_dir) 'first is not a dir'
 Check 'C:\ mtime populated' ($winObj -and @($winObj.entries | Where-Object { $_.mtime -gt 0 }).Count -gt 0) 'all mtimes are 0'
 

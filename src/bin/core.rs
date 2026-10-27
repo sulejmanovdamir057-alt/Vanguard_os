@@ -1025,17 +1025,105 @@ fn fs_mtime(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+// ─── Win32 напрямую: winapi/windows-sys в дереве нет ────────────────────────
+// Три функции, которых не существует в std: тип диска, метка/ФС тома и
+// свободное место. Крейты добавить сейчас нельзя (crates.io недоступен, а в
+// локальном кэше их нет), поэтому объявляем руками: `extern "system"` (stdcall
+// x64) + `#[link(name = "kernel32")]`. Атрибуты файлов **сюда не входят** —
+// их std отдаёт через `MetadataExt::file_attributes()`, см. [`fs_attrs`].
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        root: *const u16,
+        vol_name: *mut u16,
+        vol_name_len: u32,
+        serial: *mut u32,
+        max_comp_len: *mut u32,
+        flags: *mut u32,
+        fs_name: *mut u16,
+        fs_name_len: u32,
+    ) -> i32;
+    fn GetDiskFreeSpaceExW(
+        dir: *const u16,
+        avail_to_caller: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
+}
+
+/// NUL-терминированная UTF-16-копия пути — формат всех трёх функций выше
+/// (Win32 Unicode API принимает только `PWSTR`).
+fn fs_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// UTF-16-буфер → строка до первого NUL.
+fn fs_from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// `FILE_ATTRIBUTE_*` из метаданных файла. FFI тут не нужен: на Windows std
+/// отдаёт их сам (`std::os::windows::fs::MetadataExt::file_attributes`), это
+/// тот же битовый набор, что и в `GetFileAttributesW`.
+fn fs_attrs(meta: &std::fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes()
+}
+
+/// Дозаполняет запись диска данными Win32: тип, метка тома, ФС, свободно/всего.
+///
+/// Любая из трёх может не ответить (нет тома, сеть лежит) — тогда поле
+/// остаётся пустым/нулевым, но запись всё равно отдаётся: диск виден, даже
+/// если статистика не досталась. Ломаться целиком из-за этого нельзя — иначе
+/// «Этот компьютер» исчезал бы при сетевом сбое.
+fn fs_drive_info(name: &str, e: &mut FsEntry) {
+    let w = fs_wide(name);
+    unsafe {
+        e.dtype = GetDriveTypeW(w.as_ptr());
+        let mut vol = [0u16; 260];
+        let mut fs = [0u16; 64];
+        if GetVolumeInformationW(
+            w.as_ptr(),
+            vol.as_mut_ptr(),
+            vol.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        ) != 0
+        {
+            e.label = fs_from_wide(&vol);
+            e.fs_type = fs_from_wide(&fs);
+        }
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        if GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) != 0 {
+            e.free = free;
+            e.total = total;
+        }
+    }
+}
+
 /// Диски уровня «Этот компьютер»: `C:\`, `D:\` … `Z:\`, которые реально есть.
 ///
 /// `A:` и `B:` пропускаются намеренно — на машине без дисковода обращение к
 /// ним отвечает медленно и без всякой пользы. `Path::exists()` здесь спрашивает
-/// `GetFileAttributes`, то есть это один системный вызов на букву.
+/// `GetFileAttributes`, то есть это один системный вызов на букву; дальше идут
+/// ещё три вызова Win32 на каждый **существующий** диск ([`fs_drive_info`]) —
+/// это копейки, список дисков запрашивается один раз на открытие окна.
 fn fs_drives() -> Vec<FsEntry> {
     let mut out = Vec::new();
     for letter in b'C'..=b'Z' {
         let name = format!("{}:\\", letter as char);
         if Path::new(&name).exists() {
-            out.push(FsEntry { name, is_dir: true, size: 0, mtime: 0 });
+            let mut e = FsEntry { name: name.clone(), is_dir: true, ..FsEntry::default() };
+            fs_drive_info(&name, &mut e);
+            out.push(e);
         }
     }
     out
@@ -1083,6 +1171,12 @@ fn fs_list(path: &str) -> Response {
                     is_dir: e.file_type().map(|t| t.is_dir()).unwrap_or(false),
                     size: m.as_ref().map(|m| m.len()).unwrap_or(0),
                     mtime: m.as_ref().map(fs_mtime).unwrap_or(0),
+                    // Атрибуты — по ним окно прячет скрытые/системные записи.
+                    // Из того же снапшота метаданных, что `size`/`mtime`:
+                    // `DirEntry::metadata` симлинки не обходит, атрибуты
+                    // достаются ровно той записи, которую перечислили.
+                    attrs: m.as_ref().map(fs_attrs).unwrap_or(0),
+                    ..FsEntry::default()
                 }
             })
             .collect(),
