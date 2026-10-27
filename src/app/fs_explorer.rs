@@ -141,6 +141,11 @@ pub(super) struct FsExplorer {
     /// доскроллить новую строку в кадр (`Response::scroll_to_me`). Флаг, а не
     /// мгновенное действие: прямо в цикле нет реакции на строку, которую ищем.
     scroll_to_sel: bool,
+    /// Мутация создала объект и хочет выделить его, но имя появится в списке
+    /// только с ответом ядра — отложенный приказ. Снимается в
+    /// [`fs_apply_reply`] на первом же листинге: если имя так и не пришло
+    /// (создание не удалось), висеть оно не должно.
+    sel_pending: Option<String>,
     /// Запрос в полёте. Второй не стартуем — в канале лежит один `Receiver`.
     busy: bool,
     pending: Option<Receiver<FsReply>>,
@@ -189,6 +194,7 @@ impl FsExplorer {
             hist: Vec::new(),
             fwd: Vec::new(),
             scroll_to_sel: false,
+            sel_pending: None,
             busy: false,
             pending: None,
             ask_ai: None,
@@ -304,6 +310,14 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
                 let addr = fs.current_path();
                 fs.addr = addr;
                 fs_rebuild_view(fs);
+                // Отложенный приказ «выделить свежесозданное»: имя уже в
+                // списке, применяем и сразу просим доскроллить строку в кадр.
+                if let Some(name) = fs.sel_pending.take() {
+                    if fs.view.iter().any(|e| e.name == name) {
+                        fs.sel = Some(name);
+                        fs.scroll_to_sel = true;
+                    }
+                }
                 let status = fs_counts(fs);
                 fs.status = status;
                 fs.failed = false;
@@ -345,7 +359,12 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
                 let path = fs.path.clone();
                 fs_spawn(fs, Request::FsList { path }, FsKind::Listing);
             }
-            Err(e) => fs_fail(fs, e),
+            // Мутация не прошла: выделять нечего — приказ снимаем, иначе он
+            // применился бы к чужому листингу при следующем открытии.
+            Err(e) => {
+                fs.sel_pending = None;
+                fs_fail(fs, e);
+            }
         },
         // Запуск от администратора: строка хелпера («pid=…») — прямо в статус.
         FsReply::Status(res) => match res {
@@ -666,6 +685,32 @@ fn fs_counts(fs: &FsExplorer) -> String {
     }
 }
 
+/// Свободное имя для нового объекта в текущем списке — как Windows при
+/// «Создать папку»: «Новая папка», «Новая папка (2)», «(3)» … Регистр не
+/// важен, сравнение идёт по нижнему регистру (имена бывают русскими, поэтому
+/// `eq_ignore_ascii_case` тут не годится).
+///
+/// Кандидатов на два больше, чем занятых имён может быть в списке, — цикл
+/// ограничен `view.len() + 2` и обязан найти свободное место (голубиный
+/// принцип); отдельная ветка после цикла — формальность для компилятора.
+fn fs_unused_name(view: &[FsEntry], base: &str) -> String {
+    let taken = |n: &str| {
+        let l = n.to_lowercase();
+        view.iter().any(|e| e.name.to_lowercase() == l)
+    };
+    for i in 1..=(view.len() + 2) {
+        let cand = if i == 1 {
+            base.to_string()
+        } else {
+            format!("{} ({})", base, i)
+        };
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    format!("{} ({})", base, view.len() + 2)
+}
+
 /// Что выбрано — для статусной строки, как в «Проводнике» («1 элемент выбрано,
 /// 4.5 КБ»). `None`, если выделения нет или его уже нет в показанном списке
 /// (после смены каталога выделение чистится, так что «призрака» не бывает —
@@ -688,7 +733,8 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 // ─── Клавиши окна ───────────────────────────────────────────────────────────
 
 /// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
-/// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения.
+/// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения,
+/// Home/End — на крайние строки.
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
 /// `!ctx.wants_keyboard_input()` — иначе Delete стёр бы выделенное, пока
@@ -716,6 +762,8 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut esc = false;
     let mut up = false;
     let mut down = false;
+    let mut home = false;
+    let mut end = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -723,6 +771,8 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
         down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+        home = i.consume_key(egui::Modifiers::NONE, egui::Key::Home);
+        end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
     });
 
     if refresh {
@@ -745,6 +795,9 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     }
     if up || down {
         fs_sel_move(fs, if up { -1 } else { 1 });
+    }
+    if home || end {
+        fs_sel_edge(fs, end);
     }
 }
 
@@ -783,7 +836,23 @@ fn fs_sel_move(fs: &mut FsExplorer, dir: i32) {
         None => if dir < 0 { last } else { 0 },
         Some(i) => (i as i32 + dir).clamp(0, last as i32) as usize,
     };
-    let name = fs.view[next].name.clone();
+    fs_sel_at(fs, next);
+}
+
+/// Home/End — на крайние строки показанного вида. Как и [`fs_sel_move`]:
+/// считаем по `view` (после сортировки/фильтра), а не по `entries`.
+fn fs_sel_edge(fs: &mut FsExplorer, to_end: bool) {
+    if fs.view.is_empty() {
+        return;
+    }
+    let idx = if to_end { fs.view.len() - 1 } else { 0 };
+    fs_sel_at(fs, idx);
+}
+
+/// Ставит выделение на строку `idx` показанного вида, если оно там ещё не
+/// стоит: снимает метку удаления и просит доскроллить строку в кадр.
+fn fs_sel_at(fs: &mut FsExplorer, idx: usize) {
+    let name = fs.view[idx].name.clone();
     if fs.sel.as_deref() != Some(name.as_str()) {
         // Смена выделения снимает метку удаления — иначе второй Delete стёр бы
         // уже другую цель (та же правило, что в `fs_row_actions`).
@@ -1390,24 +1459,36 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                 ui.painter().rect_filled(fill, 1.0, color);
                             }
 
-                            // Диск приносит в подсказку всё сразу: вид, ФС и обе
-                            // цифры — по отдельным колонкам им не уместиться.
-                            let resp = if e.is_drive() && e.total > 0 {
-                                let fst = if e.fs_type.is_empty() {
-                                    String::from("ФС неизвестна")
-                                } else {
-                                    e.fs_type.clone()
-                                };
-                                resp.on_hover_text(format!(
-                                    "{} · {} · свободно {} из {}",
-                                    e.drive_kind(),
-                                    fst,
-                                    fs_bytes(e.free),
-                                    fs_bytes(e.total),
-                                ))
+                            // Подсказка строки — как в «Проводнике»: для диска
+                            // вид + ФС + обе цифры (по колонкам им не
+                            // уместиться), для обычной записи — тип, размер и
+                            // дата; скрытые ещё и помечены словом.
+                            let mut tip = fs_fmt_type(e);
+                            if e.is_drive() {
+                                if !e.fs_type.is_empty() {
+                                    tip = format!("{} · {}", tip, e.fs_type);
+                                }
+                                if e.total > 0 {
+                                    tip = format!(
+                                        "{} · свободно {} из {}",
+                                        tip,
+                                        fs_bytes(e.free),
+                                        fs_bytes(e.total),
+                                    );
+                                }
                             } else {
-                                resp
-                            };
+                                if !e.is_dir {
+                                    tip = format!("{} · {}", tip, fs_fmt_size(e));
+                                }
+                                let date = fs_fmt_date(e);
+                                if !date.is_empty() {
+                                    tip = format!("{} · изменён {}", tip, date);
+                                }
+                                if e.is_secret() {
+                                    tip = format!("{} · скрытый", tip);
+                                }
+                            }
+                            let resp = resp.on_hover_text(tip);
 
                             if resp.clicked() {
                                 // Смена выделения снимает метку «Удалить» —
@@ -1528,7 +1609,14 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         let mut e_refresh = false;
                         let mut e_up = false;
                         let mut e_rebuild = false;
+                        let mut e_new = false;
                         fill.context_menu(|ui| {
+                            // «Создать папку» только внутри каталога: на
+                            // «Этот компьютере» создавать нечего (как в
+                            // Windows — там пункт просто отсутствует).
+                            if !fs.path.is_empty() && ui.button("＋ Папка").clicked() {
+                                e_new = true;
+                            }
                             if ui.button("⟳ Обновить").clicked() {
                                 e_refresh = true;
                             }
@@ -1550,6 +1638,21 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             fs_reload(fs);
                         } else if e_up {
                             fs_up(fs);
+                        } else if e_new {
+                            // Имя — свободное («Новая папка (2)» …), оно же
+                            // уходит в строку ввода, чтобы F2-сценарий
+                            // переименования был под рукой. Выделение —
+                            // отложенно: применится, когда список придёт
+                            // (`sel_pending` в `fs_apply_reply`).
+                            let name = fs_unused_name(&fs.view, "Новая папка");
+                            fs.input = name.clone();
+                            fs.sel_pending = Some(name.clone());
+                            let path = fs_join(&fs.path, &name);
+                            fs_spawn(
+                                fs,
+                                Request::FsMkdir { path },
+                                FsKind::Mutating { clear_sel: false },
+                            );
                         } else if e_rebuild {
                             fs_rebuild_view(fs);
                             let status = fs_counts(fs);
@@ -1731,7 +1834,7 @@ fn fs_reload_result(fs: &mut FsExplorer) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanguard_os_lib::ipc::{FS_ATTR_HIDDEN, FS_ATTR_SYSTEM};
+    use vanguard_os_lib::ipc::{FsListing, FS_ATTR_HIDDEN, FS_ATTR_SYSTEM};
 
     /// Запись-конструктор: тестам важны имя, флаги и ключи сортировки.
     fn e(name: &str, is_dir: bool, size: u64, mtime: u64, attrs: u32) -> FsEntry {
@@ -1944,6 +2047,73 @@ mod tests {
 
         fs.sel = Some(String::from("нет_такого"));
         assert!(fs_sel_info(&fs).is_none(), "чужое имя не выдаём за выделение");
+    }
+
+    /// Home/End прыгают на крайние строки **показанного** вида и просят
+    /// доскроллить их в кадр; на пустом списке — тихо выходят.
+    #[test]
+    fn home_and_end_jump_to_the_edges() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![e("a", false, 0, 0, 0), e("b", false, 0, 0, 0), e("c", false, 0, 0, 0)];
+        fs_rebuild_view(&mut fs);
+
+        fs_sel_edge(&mut fs, false);
+        assert_eq!(fs.sel.as_deref(), Some("a"), "Home — на первую строку");
+        assert!(fs.scroll_to_sel);
+        fs.scroll_to_sel = false;
+        fs_sel_edge(&mut fs, true);
+        assert_eq!(fs.sel.as_deref(), Some("c"), "End — на последнюю");
+        fs_sel_edge(&mut fs, true);
+        assert_eq!(fs.sel.as_deref(), Some("c"), "на краю — без изменений");
+
+        let mut empty = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs_sel_edge(&mut empty, false);
+        assert!(empty.sel.is_none(), "пустой список — не паника");
+    }
+
+    /// Имя для «новой папки»: свободное base, потом «(2)», «(3)» …; занятость
+    /// проверяется без регистра (имена бывают русскими).
+    #[test]
+    fn unused_name_counts_like_windows() {
+        let none: Vec<FsEntry> = Vec::new();
+        assert_eq!(fs_unused_name(&none, "Новая папка"), "Новая папка");
+
+        let one = vec![e("Новая папка", true, 0, 0, 0)];
+        assert_eq!(fs_unused_name(&one, "Новая папка"), "Новая папка (2)");
+
+        let two = vec![e("Новая папка", true, 0, 0, 0), e("новая папка (2)", true, 0, 0, 0)];
+        assert_eq!(fs_unused_name(&two, "Новая папка"), "Новая папка (3)");
+    }
+
+    /// Отложенный приказ «выделить созданное» применяется на первом же
+    /// листинге, где имя реально есть, и снимается в любом случае — иначе он
+    /// прилип бы к чужому каталогу.
+    #[test]
+    fn pending_selection_applies_on_next_listing() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.path = String::from("C:\\tmp");
+        fs.sel_pending = Some(String::from("Новая папка"));
+        fs_apply_reply(
+            &mut fs,
+            FsReply::List(Ok(FsListing {
+                path: String::from("C:\\tmp"),
+                entries: vec![e("Новая папка", true, 0, 0, 0), e("b.txt", false, 1, 0, 0)],
+            })),
+        );
+        assert_eq!(fs.sel.as_deref(), Some("Новая папка"));
+        assert!(fs.scroll_to_sel, "свежая строка должна доскроллиться в кадр");
+        assert!(fs.sel_pending.is_none(), "приказ снят после применения");
+
+        // Имя не пришло (создание не удалось) — приказ не висит дальше.
+        fs.sel_pending = Some(String::from("пропавшая"));
+        fs_apply_reply(
+            &mut fs,
+            FsReply::List(Ok(FsListing {
+                path: String::from("C:\\tmp"),
+                entries: vec![e("b.txt", false, 1, 0, 0)],
+            })),
+        );
+        assert!(fs.sel_pending.is_none());
     }
 
     /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.
