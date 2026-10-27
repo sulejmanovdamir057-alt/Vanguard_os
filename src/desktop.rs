@@ -185,7 +185,12 @@ impl Desktop {
         // Enter, когда клавиатура ничья — переносим фокус в строку ввода терминала.
         // wants_keyboard_input() означает «кто-то держит клавиатуру»: так мы не
         // перехватываем Enter у набранной команды и не дублируем отправку.
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !ctx.wants_keyboard_input() {
+        // **Alt** отсекается намеренно: Alt+Enter в «Файлах» открывает свойства
+        // (`fs_keys`), а хоткей читается **до** отрисовки окон — без этой
+        // проверки один Alt+Enter увёл бы фокус в терминал **и** открыл диалог.
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.alt)
+            && !ctx.wants_keyboard_input()
+        {
             intents.push(DesktopIntent::FocusInput);
         }
         intents

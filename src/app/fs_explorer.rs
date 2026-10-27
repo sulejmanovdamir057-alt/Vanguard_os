@@ -34,13 +34,20 @@
 //!   каталогу (чистый фильтр `view`, без IPC, Ctrl+F / ✕ / Escape — очистка);
 //! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓/Home/End —
 //!   [`fs_keys`], [`fs_delete_key`], [`fs_sel_move`]; Delete, как и кнопка
-//!   «✕ Удалить», работает в два шага — песочницы больше нет.
+//!   «✕ Удалить», работает в два шага — песочницы больше нет;
+//! - **окно «Свойства»** (пункт меню и Alt+Enter): свой отдельный `egui::Window`
+//!   поверх списка, [`fs_props_window`] — [`fs_props_rows`], строки чистые и
+//!   тестируются без окна. Диалог держит **снимок** объекта (см. [`FsProps`]),
+//!   поэтому переживает F5 и закрывается своим крестиком.
 
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use super::*;
+// Атрибуты нужны основному коду (окно «Свойства»), не только тестам:
+// `app.rs` в свой glob-импорт их не включает.
+use vanguard_os_lib::ipc::{FS_ATTR_HIDDEN, FS_ATTR_SYSTEM};
 
 /// Высоты рядов задаются явно и не берутся из `ui.available_size_before_wrap()`.
 ///
@@ -161,6 +168,13 @@ pub(super) struct FsExplorer {
     /// Кнопка «Спросить ИИ» попросила панель: готовый вопрос ждёт родителя.
     /// Как и `pending` — это флаг, а не вызов: своя панель у модуля нет.
     ask_ai: Option<String>,
+    /// Открытое окно «Свойства»: **снимок** пути и записи на момент открытия.
+    ///
+    /// Снимок, а не ссылка на строку списка: в Windows диалог свойств переживает
+    /// обновление каталога и закрывается своим крестиком, а не пропадает вместе
+    /// с выделением. Пустой `path` у диска — норма (на «Этот компьютере» пути
+    /// нет, сам диск `C:\` и есть путь).
+    props: Option<FsProps>,
     /// Та же счётная дуга, что у шелла: `update()` держит по ней кадр живым,
     /// а панель задач показывает «⚙». Общая именно потому, что счётчик один.
     bg: Arc<AtomicUsize>,
@@ -209,6 +223,7 @@ impl FsExplorer {
             busy: false,
             pending: None,
             ask_ai: None,
+            props: None,
             bg,
         }
     }
@@ -798,7 +813,8 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 
 /// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
 /// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения,
-/// Home/End — на крайние строки, Ctrl+F — фокус в строку поиска.
+/// Home/End — на крайние строки, Ctrl+F — фокус в строку поиска,
+/// Alt+Enter — свойства выделенного.
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
 /// `!ctx.wants_keyboard_input()` — иначе Delete стёр бы выделенное, пока
@@ -829,6 +845,7 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut home = false;
     let mut end = false;
     let mut find = false;
+    let mut props = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -840,6 +857,12 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
         // COMMAND = Ctrl на Windows: как в «Проводнике», фокус в поиск.
         find = i.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
+        // Alt+Enter — «Свойства», как в проводнике. Модификатор обязан быть
+        // ровно ALT: без этого строка перехватила бы и голый Enter. Чтение
+        // глобального хоткея стола идёт **до** окон, но оно тоже пропускает
+        // Alt+Enter (см. `desktop.rs::handle_hotkeys`) — иначе хоткей увёл бы
+        // фокус в терминал раньше, чем мы успели бы съесть событие.
+        props = i.consume_key(egui::Modifiers::ALT, egui::Key::Enter);
     });
 
     if refresh {
@@ -870,6 +893,13 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         // Кламп фокуса будет при отрисовке строки пути — здесь виджета ещё
         // нет, `fs_keys` отрабатывает раньше (см. `draw_fs_window`).
         fs.focus_search = true;
+    }
+    if props {
+        // Без выделения — тихо: в Windows Alt+Enter на пустом месте тоже
+        // ничего не делает.
+        if let Some(name) = fs.sel.clone() {
+            fs_props_open(fs, &name);
+        }
     }
 }
 
@@ -1445,6 +1475,7 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         let mut m_delete: Option<String> = None;
                         let mut m_copy: Option<String> = None;
                         let mut m_ai: Option<String> = None;
+                        let mut m_props: Option<String> = None;
                         for e in &fs.view {
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(w, LIST_ROW_H),
@@ -1635,6 +1666,14 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                         m_delete = Some(e.name.clone());
                                     }
                                 }
+                                ui.separator();
+                                if ui
+                                    .button("Свойства")
+                                    .on_hover_text("Alt+Enter")
+                                    .clicked()
+                                {
+                                    m_props = Some(e.name.clone());
+                                }
                             });
                         }
                         if let Some(d) = enter {
@@ -1682,6 +1721,9 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         if let Some(name) = m_ai {
                             let full = fs_pretty(Path::new(&fs_join(&fs.path, &name)));
                             fs.ask_ai = Some(format!("Расскажи про {}", full));
+                        }
+                        if let Some(name) = m_props {
+                            fs_props_open(fs, &name);
                         }
 
                         // Пустое место списка — «Проводник» и тут говорит:
@@ -1848,6 +1890,177 @@ fn fs_row_status(ui: &mut egui::Ui, fs: &mut FsExplorer) {
     });
 }
 
+// ─── Окно «Свойства» ────────────────────────────────────────────────────────
+
+/// Снимок объекта для окна «Свойства»: полный путь и запись **на момент
+/// открытия**. Диалог не перечитывается при обновлении каталога — как в
+/// Windows: открытые свойства переживают F5 и закрываются своим крестиком.
+struct FsProps {
+    /// Полный путь объекта, уже без `\\?\` (`fs_pretty` — при открытии).
+    path: String,
+    /// Клон строки списка: дальше с `view` диалог не сверяется.
+    entry: FsEntry,
+}
+
+/// Открывает «Свойства» строки `name`. Имя ищется в **показанном** списке —
+/// пункты меню и Alt+Enter ведут только туда; неизвестное имя игнорируется
+/// (строка могла уйти под фильтр между кликом и применением).
+fn fs_props_open(fs: &mut FsExplorer, name: &str) {
+    let Some(e) = fs.view.iter().find(|e| e.name == name) else {
+        return;
+    };
+    let full = fs_pretty(Path::new(&fs_join(&fs.path, name)));
+    let entry = e.clone();
+    fs.props = Some(FsProps { path: full, entry });
+}
+
+/// Строки диалога свойств: `(подпись, значение)`. Чистая функция — гоняется
+/// юнит-тестами без окна и без IPC; рисует их [`fs_props_window`].
+///
+/// Файлу/папке — тип, расположение, полный путь, размер (только файлу: размер
+/// папки у нас не считается, а врать «0 Б» хуже отсутствия строки), дата и
+/// атрибуты. Диску — вид, метка, ФС и три цифры объёма, как в свойствах тома
+/// Windows; проценты считаются от `total`, `total == 0` вовсе не показывает
+/// блок (старый ядро могло не прислать цифры).
+fn fs_props_rows(path: &str, e: &FsEntry) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if e.is_drive() {
+        rows.push((String::from("Тип"), String::from(e.drive_kind())));
+        rows.push((
+            String::from("Метка тома"),
+            if e.label.is_empty() {
+                String::from("—")
+            } else {
+                e.label.clone()
+            },
+        ));
+        rows.push((
+            String::from("Файловая система"),
+            if e.fs_type.is_empty() {
+                String::from("—")
+            } else {
+                e.fs_type.clone()
+            },
+        ));
+        if e.total > 0 {
+            rows.push((String::from("Общий объём"), fs_bytes(e.total)));
+            rows.push((
+                String::from("Занято"),
+                fs_bytes(e.total.saturating_sub(e.free)),
+            ));
+            let pct = (e.free as f64 / e.total as f64 * 100.0).round() as u64;
+            rows.push((
+                String::from("Свободно"),
+                format!("{} ({} %)", fs_bytes(e.free), pct),
+            ));
+        }
+        rows.push((String::from("Путь"), path.to_string()));
+        return rows;
+    }
+
+    rows.push((String::from("Тип"), fs_fmt_type(e)));
+    if let Some(parent) = fs_parent(path) {
+        if !parent.is_empty() {
+            rows.push((String::from("Расположение"), parent));
+        }
+    }
+    rows.push((String::from("Полный путь"), path.to_string()));
+    if !e.is_dir {
+        rows.push((
+            String::from("Размер"),
+            format!("{} ({} байт)", fs_bytes(e.size), e.size),
+        ));
+    }
+    let date = fs_fmt_date(e);
+    rows.push((
+        String::from("Изменён"),
+        if date.is_empty() {
+            String::from("—")
+        } else {
+            date
+        },
+    ));
+    let mut flags: Vec<&str> = Vec::new();
+    if e.attrs & FS_ATTR_HIDDEN != 0 {
+        flags.push("скрытый");
+    }
+    if e.attrs & FS_ATTR_SYSTEM != 0 {
+        flags.push("системный");
+    }
+    rows.push((
+        String::from("Атрибуты"),
+        if flags.is_empty() {
+            String::from("обычный")
+        } else {
+            flags.join(", ")
+        },
+    ));
+    rows
+}
+
+/// Окно «Свойства»: свой `egui::Window`, а не строка внутри «Файлов» — как в
+/// Windows, диалог отдельный и крестиком закрывается именно он (`open` связан
+/// с `fs.props`). Идентификатор **один** на все объекты, иначе позиция окна
+/// прыгала бы к дефолтной при каждом новом объекте (id строится от заголовка,
+/// а заголовок у нас содержит имя файла).
+///
+/// Вызывается из `draw_fs_window` после самого окна списка; при `None`
+/// возвращается мгновенно — пустого окна «в холостую» каждый кадр нет.
+fn fs_props_window(ctx: &egui::Context, fs: &mut FsExplorer) {
+    let Some(p) = fs.props.as_mut() else {
+        return;
+    };
+    let title = format!("Свойства: {}", p.entry.name);
+    let rows = fs_props_rows(&p.path, &p.entry);
+    let mut open = true;
+    egui::Window::new(title)
+        .id(egui::Id::new("fs_props_window"))
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            egui::Grid::new("fs_props_grid")
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .show(ui, |ui| {
+                    let dim = egui::Color32::from_rgb(130, 130, 135);
+                    for (k, v) in &rows {
+                        ui.label(egui::RichText::new(k).size(11.0).color(dim));
+                        ui.label(egui::RichText::new(v).size(11.0));
+                        ui.end_row();
+                    }
+                });
+            // Полоса свободного места диска — тот же приём, что в строке
+            // списка, только крупнее: в свойствах тома Windows цифры всегда
+            // идут вместе с визуальной долей.
+            let e = &p.entry;
+            if e.is_drive() && e.total > 0 {
+                let frac = (e.free as f64 / e.total as f64).clamp(0.0, 1.0) as f32;
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 10.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(58, 58, 66));
+                let fill = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.left() + rect.width() * frac, rect.bottom()),
+                );
+                let color = if frac > 0.5 {
+                    egui::Color32::from_rgb(86, 175, 80)
+                } else if frac > 0.2 {
+                    egui::Color32::from_rgb(240, 190, 60)
+                } else {
+                    egui::Color32::from_rgb(230, 90, 70)
+                };
+                ui.painter().rect_filled(fill, 2.0, color);
+            }
+        });
+    if !open {
+        fs.props = None;
+    }
+}
+
 impl VanguardOSApp {
     /// Разбирает ответы фоновых запросов «Файлов». Вызывается из `update()`
     /// **каждый кадр и без условий** — та же дисциплина, что у `check_ai_stream`:
@@ -1880,6 +2093,10 @@ impl VanguardOSApp {
     /// Окно «Файлы»: список перечитывается у ядро по клику, а не каждый кадр —
     /// иначе на каждую рамку уходил бы IPC-вызов.
     pub(super) fn draw_fs_window(&mut self, ctx: &egui::Context) {
+        // «Свойства» рисуется **до** проверки `is_open`: диалог, как в Windows,
+        // переживает закрытие списка и закрывается своим крестиком. Ключи и
+        // строки списка, наоборот, требуют открытого окна — ниже.
+        fs_props_window(ctx, &mut self.fs);
         if !self.windows.explorer.is_open {
             // Окно закрыто — сбрасываем флаг: при следующем открытии список
             // должен перечитаться у ядра, файлы могли измениться извне.
@@ -2288,6 +2505,126 @@ mod tests {
         assert_eq!(fs_plural(14, "x", "y", "z"), "z", "14 — не «y»");
         assert_eq!(fs_plural(21, "x", "y", "z"), "x");
         assert_eq!(fs_plural(22, "x", "y", "z"), "y");
+    }
+
+    /// Строки свойств файла: тип, расположение, полный путь, размер с байтами,
+    /// дата и атрибуты; у папки размерной строки нет (мы его не считаем —
+    /// отсутствие честнее, чем «0 Б»).
+    #[test]
+    fn props_rows_describe_file_and_folder() {
+        let file = FsEntry {
+            name: String::from("report.txt"),
+            is_dir: false,
+            size: 2048,
+            mtime: 1_700_000_000,
+            attrs: FS_ATTR_HIDDEN,
+            ..FsEntry::default()
+        };
+        let rows = fs_props_rows(r"C:\docs\report.txt", &file);
+        let get = |k: &str| {
+            rows.iter()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("<нет строки>")
+        };
+        assert_eq!(get("Тип"), "TXT-файл");
+        assert_eq!(get("Расположение"), r"C:\docs");
+        assert_eq!(get("Полный путь"), r"C:\docs\report.txt");
+        assert_eq!(get("Размер"), "2.0 КБ (2048 байт)");
+        assert_ne!(get("Изменён"), "—", "mtime задан — дата должна быть");
+        assert_eq!(get("Атрибуты"), "скрытый");
+
+        let dir = FsEntry {
+            name: String::from("docs"),
+            is_dir: true,
+            ..FsEntry::default()
+        };
+        let rows = fs_props_rows(r"C:\docs", &dir);
+        assert!(
+            !rows.iter().any(|(k, _)| k == "Размер"),
+            "у папки нет строки размера"
+        );
+        assert_eq!(
+            rows.iter().find(|(k, _)| k == "Тип").unwrap().1,
+            "Папка"
+        );
+        assert_eq!(
+            rows.iter().find(|(k, _)| k == "Атрибуты").unwrap().1,
+            "обычный"
+        );
+    }
+
+    /// Свойства диска: три цифры объёма и проценты; без `total` (старое ядро
+    /// не прислало) блок объёма не показывается вовсе, а не врёт нулями.
+    #[test]
+    fn props_rows_describe_drive() {
+        let drive = FsEntry {
+            name: String::from("C:\\"),
+            is_dir: true,
+            dtype: vanguard_os_lib::ipc::DRIVE_FIXED,
+            label: String::from("System"),
+            fs_type: String::from("NTFS"),
+            total: 4096,
+            free: 1024,
+            ..FsEntry::default()
+        };
+        let rows = fs_props_rows("C:\\", &drive);
+        let get = |k: &str| {
+            rows.iter()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("<нет строки>")
+        };
+        assert_eq!(get("Тип"), "Локальный диск");
+        assert_eq!(get("Метка тома"), "System");
+        assert_eq!(get("Файловая система"), "NTFS");
+        assert_eq!(get("Общий объём"), "4.0 КБ");
+        assert_eq!(get("Занято"), "3.0 КБ");
+        assert_eq!(get("Свободно"), "1.0 КБ (25 %)");
+
+        let bare = FsEntry {
+            name: String::from("D:\\"),
+            is_dir: true,
+            ..FsEntry::default()
+        };
+        let rows = fs_props_rows("D:\\", &bare);
+        assert!(
+            !rows.iter().any(|(k, _)| k == "Общий объём"),
+            "total = 0 — блок объёма скрыт"
+        );
+        assert_eq!(
+            rows.iter().find(|(k, _)| k == "Метка тома").unwrap().1,
+            "—",
+            "пустая метка — прочерк, а не пустая ячейка"
+        );
+    }
+
+    /// Диалог берёт снимок: открылся — и переживает обновление списка; имя,
+    /// которого больше нет в `view`, не открывает ничего.
+    #[test]
+    fn props_open_snapshots_the_entry() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.path = String::from(r"C:\docs");
+        fs.entries = vec![e("a.txt", false, 10, 0, 0)];
+        fs_rebuild_view(&mut fs);
+
+        fs_props_open(&mut fs, "a.txt");
+        let p = fs.props.as_ref().expect("свойства открыты");
+        assert_eq!(p.path, r"C:\docs\a.txt");
+        assert_eq!(p.entry.name, "a.txt");
+
+        // Список обновился и записи больше — диалог держит свой снимок.
+        fs.entries.clear();
+        fs_rebuild_view(&mut fs);
+        assert_eq!(
+            fs.props.as_ref().unwrap().entry.name,
+            "a.txt",
+            "снимок переживает перечитывание каталога"
+        );
+
+        // Чужое имя (например, ушедшее под фильтр) — молча ничего.
+        fs_props_open(&mut fs, "пропавшая.txt");
+        assert_eq!(fs.props.as_ref().unwrap().entry.name, "a.txt");
     }
 
     /// Колонки «Тип»/«Размер»/«Дата»: подписи проводника и особые случаи диска.
