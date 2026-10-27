@@ -723,6 +723,24 @@ fn fs_save(fs: &mut FsExplorer) {
     fs_spawn(fs, Request::FsWrite { path: path.clone(), content }, FsKind::Writing(path));
 }
 
+/// «＋ Папка» одной кнопкой: свободное имя («Новая папка», «Новая папка (2)»
+/// …), оно же уходит в строку ввода — чтобы F2-сценарий переименования был
+/// под рукой. Выделение отложенно (`sel_pending`): применится, когда список
+/// придёт от ядра. Общий код трёх входов: кнопка, пустое место меню и
+/// Ctrl+Shift+N.
+///
+/// На «Этот компьютере» молчит — там создавать некуда (как и кнопка).
+fn fs_new_folder(fs: &mut FsExplorer) {
+    if fs.path.is_empty() || fs.busy {
+        return;
+    }
+    let name = fs_unused_name(&fs.view, "Новая папка");
+    fs.input = name.clone();
+    fs.sel_pending = Some(name.clone());
+    let path = fs_join(&fs.path, &name);
+    fs_spawn(fs, Request::FsMkdir { path }, FsKind::Mutating { clear_sel: false });
+}
+
 /// Общая валидация строки ввода: пустое имя — ошибка в статус и `None`,
 /// иначе — готовое имя. Три кнопки делили этот же текст с разной подсказкой.
 fn fs_named_input(fs: &mut FsExplorer, prompt: &str) -> Option<String> {
@@ -1082,8 +1100,9 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 
 /// Клавиши «Файлов»: F5 — обновить, F2 — имя в строку ввода, Delete — удалить
 /// (в два шага), Esc — снять выделение, ↑/↓ — перенос выделения,
-/// Home/End — на крайние строки, Backspace — вверх, Alt+←/→ — история,
-/// Ctrl+F — фокус в строку поиска, Alt+D/F4 — фокус в адрес,
+/// Shift+↑/↓ — расширение набора, Home/End — на крайние строки,
+/// Backspace — вверх, Alt+←/→ — история, Ctrl+F — фокус в строку поиска,
+/// Ctrl+A — выделить всё, Ctrl+Shift+N — новая папка, Alt+D/F4 — фокус в адрес,
 /// Ctrl+C/X/V — буфер обмена, Alt+Enter — свойства выделенного.
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
@@ -1126,6 +1145,7 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut select_all = false;
     let mut shift_up = false;
     let mut shift_down = false;
+    let mut new_folder = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -1163,6 +1183,11 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         clip_paste = i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
         // Ctrl+A — весь показанный список (применение ниже, после потребления).
         select_all = i.consume_key(egui::Modifiers::COMMAND, egui::Key::A);
+        // Ctrl+Shift+N — «создать папку», горячая клавиша «Проводника».
+        new_folder = i.consume_key(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::N,
+        );
         // Alt+Enter — «Свойства», как в проводнике. Модификатор обязан быть
         // ровно ALT: без этого строка перехватила бы и голый Enter. Чтение
         // глобального хоткея стола идёт **до** окон, но оно тоже пропускает
@@ -1248,6 +1273,11 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
             fs.extra = names.into_iter().skip(1).collect();
             fs.confirm = None;
         }
+    }
+    if new_folder {
+        // Ctrl+Shift+N: внутри каталога создаёт, на «Этот компьютере» молчит
+        // (`fs_new_folder`), как и кнопка.
+        fs_new_folder(fs);
     }
 }
 
@@ -2441,20 +2471,8 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         } else if e_up {
                             fs_up(fs);
                         } else if e_new {
-                            // Имя — свободное («Новая папка (2)» …), оно же
-                            // уходит в строку ввода, чтобы F2-сценарий
-                            // переименования был под рукой. Выделение —
-                            // отложенно: применится, когда список придёт
-                            // (`sel_pending` в `fs_apply_reply`).
-                            let name = fs_unused_name(&fs.view, "Новая папка");
-                            fs.input = name.clone();
-                            fs.sel_pending = Some(name.clone());
-                            let path = fs_join(&fs.path, &name);
-                            fs_spawn(
-                                fs,
-                                Request::FsMkdir { path },
-                                FsKind::Mutating { clear_sel: false },
-                            );
+                            // Общий путь создания — кнопка, меню и Ctrl+Shift+N.
+                            fs_new_folder(fs);
                         } else if e_paste {
                             fs_paste(fs);
                         } else if e_rebuild {
@@ -3124,6 +3142,24 @@ mod tests {
         fs_prune_sel(&mut fs);
         assert_eq!(fs.sel.as_deref(), Some("c"), "набор непуст — sel обязателен");
         assert!(fs.extra.is_empty());
+    }
+
+    /// «Новая папка» одним входом ([`fs_new_folder`]): на «Этот компьютере» и
+    /// при занятости — тихий выход **без** сокета. Успешный путь здесь намеренно
+    /// не гоняется: он уходит `fs_spawn`'ом, а юнит-тест не должен поднимать
+    /// ядро (имя и `sel_pending` проверяет другой тест через `fs_apply_reply`).
+    #[test]
+    fn new_folder_refuses_without_a_socket() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs_new_folder(&mut fs); // «Этот компьютер»: пути нет
+        assert!(fs.pending.is_none());
+        assert!(fs.input.is_empty());
+
+        fs.path = String::from(r"C:\docs");
+        fs.busy = true;
+        fs_new_folder(&mut fs);
+        assert!(fs.pending.is_none(), "занятость — без второго полёта");
+        assert!(fs.input.is_empty(), "и строку ввода не трогаем");
     }
 
     /// Статусная строка при множественном выделении: число объектов и сумма
