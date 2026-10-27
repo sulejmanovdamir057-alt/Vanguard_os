@@ -34,7 +34,7 @@
 //!   каталогу (чистый фильтр `view`, без IPC, Ctrl+F / ✕ / Escape — очистка);
 //! - **контекстное меню строки** (ПКМ) и **клавиши** F5/F2/Delete/Esc/↑↓/Home/End,
 //!   Backspace (вверх), Alt+←/→ (история), Alt+D/F4 (адрес), Ctrl+F, Ctrl+C/X/V —
-//!   [`fs_keys`], [`fs_delete_key`], [`fs_sel_move`]; Delete, как и кнопка
+//!   [`fs_keys`], [`fs_delete_rows`], [`fs_sel_move`]; Delete, как и кнопка
 //!   «✕ Удалить», работает в два шага — песочницы больше нет;
 //! - **окно «Свойства»** (пункт меню и Alt+Enter): свой отдельный `egui::Window`
 //!   поверх списка, [`fs_props_window`] — [`fs_props_rows`], строки чистые и
@@ -95,9 +95,10 @@ const SORT_TYPE: u8 = 3;
 /// (Ctrl+X / «Вырезать»): при успешной вставке источник удаляется.
 #[derive(Clone)]
 struct FsClip {
-    /// Абсолютный путь источника (сырой, с `\\?\` не нужен — берём из ответа
-    /// ядра через `fs_join` + `fs_pretty` в момент копирования).
-    path: String,
+    /// Абсолютные пути источников (их имена в момент копирования берутся из
+    /// выделения — буфер не пересчитывается, даже когда человек уходит в другой
+    /// каталог: вставка всегда идёт в текущий).
+    paths: Vec<String>,
     /// true — вырезание: вставка перемещает и очищает буфер.
     cut: bool,
 }
@@ -110,11 +111,25 @@ pub(super) struct FsExplorer {
     path: String,
     /// Последний список от ядра: порядок уже приведён к «каталоги первыми».
     entries: Vec<FsEntry>,
-    /// Выбранная запись — имя внутри текущего каталога.
+    /// Основная выбранная запись — имя внутри текущего каталога. По ней
+    /// работают одиночные действия (F2, «Свойства», «Админ», двойной клик);
+    /// весь набор — [`fs_sel_names`]: `sel` + `extra`. Инвариант: набор
+    /// пуст ⇔ `sel == None`, поэтому «что-то выделено» = `sel.is_some()`.
     sel: Option<String>,
+    /// Остальные выделенные строки — снятые Ctrl/Shift-кликом, в порядке
+    /// кликов. Порядок важен только для того, чтобы при снятии основной
+    /// строки новой основной становилась последняя добавленная.
+    extra: Vec<String>,
+    /// Отсчёт для Shift-кликa: строка, от которой тянется диапазон. Как в
+    /// Windows, меняется только обычным и Ctrl-кликом — Shift его держит,
+    /// иначе два Shift-кликa подряд сузили бы диапазон до одной строки.
+    anchor: Option<String>,
     /// Кто ждёт **второго** клика по «Удалить». Песочницы больше нет, поэтому
     /// один щелчок больше не должен ничего стирать — см. `fs_row_actions`.
-    confirm: Option<String>,
+    /// Хранит **весь набор**, снятый при первом нажатии: второй нажатие
+    /// удалит ровно то, что было выделено, даже если к тому моменту набор
+    /// вырос Ctrl-кликом (иначе метка «✓ Точно» врала бы).
+    confirm: Option<Vec<String>>,
     /// Открытый файл: его абсолютный путь и содержимое в редакторе.
     file: String,
     code: String,
@@ -184,6 +199,12 @@ pub(super) struct FsExplorer {
     /// Запрос в полёте. Второй не стартуем — в канале лежит один `Receiver`.
     busy: bool,
     pending: Option<Receiver<FsReply>>,
+    /// Остаток массовой операции (удаление/вставка нескольких объектов):
+    /// ядро обслуживает запрос по одному, а `busy` держит единственный полёт,
+    /// поэтому следующий запрос встаёт сюда и уходит из [`fs_apply_reply`],
+    /// когда предыдущий ответил. Пустая очередь = обычный одиночный запрос;
+    /// на ошибке очередь вычищается — дальше не тащим полу выполненное.
+    queue: Vec<Request>,
     /// Кнопка «Спросить ИИ» попросила панель: готовый вопрос ждёт родителя.
     /// Как и `pending` — это флаг, а не вызов: своя панель у модуля нет.
     ask_ai: Option<String>,
@@ -227,6 +248,8 @@ impl FsExplorer {
             path: String::new(),
             entries: Vec::new(),
             sel: None,
+            extra: Vec::new(),
+            anchor: None,
             confirm: None,
             file: String::new(),
             code: String::new(),
@@ -250,6 +273,7 @@ impl FsExplorer {
             sel_pending: None,
             busy: false,
             pending: None,
+            queue: Vec::new(),
             ask_ai: None,
             props: None,
             clip: None,
@@ -337,6 +361,26 @@ fn fs_spawn(fs: &mut FsExplorer, req: Request, kind: FsKind) -> bool {
     true
 }
 
+/// Ставит массовую операцию: первый запрос — в полёт, остальные — в очередь
+/// [`FsExplorer::queue`], откуда их разбирает [`fs_apply_reply`] после каждого
+/// ответа. Ядро обслуживает запрос за запросом, а `busy` держит единственный
+/// полёт — без очереди второй объект ждал бы вечность.
+///
+/// Возвращает `false`, если запрос не ушёл (занято) — очередь при этом
+/// вычищается, иначе она уехала бы в никуда вместе с отказом.
+fn fs_spawn_batch(fs: &mut FsExplorer, reqs: Vec<Request>, clear_sel: bool) -> bool {
+    let mut it = reqs.into_iter();
+    let Some(first) = it.next() else {
+        return false;
+    };
+    fs.queue = it.collect();
+    if !fs_spawn(fs, first, FsKind::Mutating { clear_sel }) {
+        fs.queue.clear();
+        return false;
+    }
+    true
+}
+
 /// Закрывает задачу: полёта больше нет, счётчик фоновых задач возвращён в 0.
 fn fs_finish(fs: &mut FsExplorer) {
     fs.busy = false;
@@ -370,7 +414,11 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
                 // списке, применяем и сразу просим доскроллить строку в кадр.
                 if let Some(name) = fs.sel_pending.take() {
                     if fs.view.iter().any(|e| e.name == name) {
+                        // Приказ «выделить свежесозданное» — набор схлопывается
+                        // к нему (как клик без модификаторов).
+                        fs.anchor = Some(name.clone());
                         fs.sel = Some(name);
+                        fs.extra.clear();
                         fs.scroll_to_sel = true;
                     }
                 }
@@ -411,16 +459,27 @@ fn fs_apply_reply(fs: &mut FsExplorer, reply: FsReply) {
                 // Вставка-перенос дошла — буфер гасит только успех (см. `fs_paste`).
                 fs_clip_settle(fs, true);
                 if clear_sel {
-                    fs.sel = None;
-                    fs.confirm = None;
+                    fs_clear_sel(fs);
                 }
-                let path = fs.path.clone();
-                fs_spawn(fs, Request::FsList { path }, FsKind::Listing);
+                // Массовая операция: запросы уже лежат в очереди с посчитанными
+                // путями, так что очистка выделения ей не мешает. Следующий
+                // уходит вместо листинга — каталог перечитаем, когда всё
+                // выполнится (иначе список моргал бы после каждой строки).
+                if !fs.queue.is_empty() {
+                    let next = fs.queue.remove(0);
+                    fs_spawn(fs, next, FsKind::Mutating { clear_sel });
+                } else {
+                    let path = fs.path.clone();
+                    fs_spawn(fs, Request::FsList { path }, FsKind::Listing);
+                }
             }
             // Мутация не прошла: выделять нечего — приказ снимаем, иначе он
             // применился бы к чужому листингу при следующем открытии. Буфер
             // при этом остаётся: вырезанное не пропало из-за одной ошибки.
+            // Очередь тоже вычищаем: частично выполненная массовая операция
+            // останавливается на первой ошибке (F5 покажет, что реально осталось).
             Err(e) => {
+                fs.queue.clear();
                 fs_clip_settle(fs, false);
                 fs.sel_pending = None;
                 fs_fail(fs, e);
@@ -544,8 +603,7 @@ fn fs_navigate(fs: &mut FsExplorer, path: &str) {
         return;
     }
     hist_push(&mut fs.hist, &mut fs.fwd, &fs.path);
-    fs.sel = None;
-    fs.confirm = None;
+    fs_clear_sel(fs);
     fs_spawn(fs, Request::FsList { path: path.to_string() }, FsKind::Listing);
 }
 
@@ -566,8 +624,7 @@ fn fs_back(fs: &mut FsExplorer) {
         Some(p) => p,
         None => return,
     };
-    fs.sel = None;
-    fs.confirm = None;
+    fs_clear_sel(fs);
     fs_spawn(fs, Request::FsList { path: prev }, FsKind::Listing);
 }
 
@@ -580,8 +637,7 @@ fn fs_forward(fs: &mut FsExplorer) {
         Some(p) => p,
         None => return,
     };
-    fs.sel = None;
-    fs.confirm = None;
+    fs_clear_sel(fs);
     fs_spawn(fs, Request::FsList { path: next }, FsKind::Listing);
 }
 
@@ -684,25 +740,50 @@ fn fs_named_input(fs: &mut FsExplorer, prompt: &str) -> Option<String> {
 /// Пересобирает `view` из `entries`. Зовётся на каждый новый листинг, клик по
 /// шапке колонки, переключение чекбокса «скрытые» и **каждый символ** поиска —
 /// не на каждый кадр.
+///
+/// Заодно вычищает выделение: строка, которой больше нет в показанном списке,
+/// не должна остаться ни в `sel`, ни в `extra`, ни в якоре — над невидимым
+/// объектом нельзя действовать, а якорь протянул бы следующий Shift-клик
+/// диапазон по чужим именам.
 fn fs_rebuild_view(fs: &mut FsExplorer) {
     let (view, hidden) =
         fs_build_view(&fs.entries, fs.show_hidden, fs.sort_col, fs.sort_desc, &fs.query);
     fs.view = view;
     fs.hidden = hidden;
+    fs_prune_sel(fs);
+}
+
+/// Отбрасывает из выделения то, чего больше нет в `view` (см.
+/// [`fs_rebuild_view`]), и снимает метку удаления, если набор изменился:
+/// второй Delete обязан удалять ровно то, что видел человек при первом.
+fn fs_prune_sel(fs: &mut FsExplorer) {
+    let visible = |n: &str| fs.view.iter().any(|e| e.name == n);
+    if fs.anchor.as_deref().is_some_and(|a| !visible(a)) {
+        fs.anchor = None;
+    }
+    if fs.sel.as_deref().is_some_and(|s| !visible(s)) {
+        fs.sel = None;
+    }
+    if !fs.extra.is_empty() {
+        fs.extra.retain(|n| visible(n));
+        // Инвариант набора: `sel` есть ⇔ набор непуст (см. `fs_select`).
+        if fs.sel.is_none() && !fs.extra.is_empty() {
+            fs.sel = Some(fs.extra.remove(0));
+        }
+    }
+    let mismatch = fs.confirm.as_ref().is_some_and(|c| *c != fs_sel_names(fs));
+    if mismatch {
+        fs.confirm = None;
+    }
 }
 
 /// Поиск изменился (ввод символа, ✕ или Ctrl+F-очистка): пересобрать вид и,
 /// если выделенная строка в новый вид не попала, снять выделение — цель,
-/// которой не видно, нельзя оставлять под Delete/F2. Счётчик обновляется
+/// которой не видно, нельзя оставлять под Delete/F2 (делает
+/// [`fs_prune_sel`], которую зовёт [`fs_rebuild_view`]). Счётчик обновляется
 /// тоже здесь: статус обязан называть число **показанных** совпадений.
 fn fs_query_changed(fs: &mut FsExplorer) {
     fs_rebuild_view(fs);
-    if let Some(name) = fs.sel.clone() {
-        if !fs.view.iter().any(|e| e.name == name) {
-            fs.sel = None;
-            fs.confirm = None;
-        }
-    }
     let status = fs_counts(fs);
     fs.status = status;
     fs.failed = false;
@@ -824,6 +905,133 @@ fn fs_unused_name(view: &[FsEntry], base: &str) -> String {
     format!("{} ({})", base, view.len() + 2)
 }
 
+// ─── Множественное выделение ───────────────────────────────────────────────
+
+/// Снять выделение целиком: основная строка, набор, якорь и метку удаления.
+/// Одна точка правды — иначе где-нибудь незаметно останется якорь, от которого
+/// следующий Shift-клик протянет диапазон из прошлого каталога.
+fn fs_clear_sel(fs: &mut FsExplorer) {
+    fs.sel = None;
+    fs.extra.clear();
+    fs.anchor = None;
+    fs.confirm = None;
+}
+
+/// Все выделенные имена, **видимые** в текущем показанном списке: основная
+/// строка первыми, затем `extra` в порядке кликов, без дублей. Строка, ушедшая
+/// под фильтр или из другой папки, в набор не попадает — над невидимым
+/// объектом действовать нельзя (то же правило, что для одного `sel`).
+///
+/// Инвариант набора: пусто ⇔ `sel == None` (см. [`fs_select`]).
+///
+/// Чистая функция (без рендера и IPC) — гоняется юнит-тестами.
+fn fs_sel_names(fs: &FsExplorer) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |n: &String| {
+        if fs.view.iter().any(|e| &e.name == n) && !out.contains(n) {
+            out.push(n.clone());
+        }
+    };
+    if let Some(s) = &fs.sel {
+        push(s);
+    }
+    for n in &fs.extra {
+        push(n);
+    }
+    out
+}
+
+/// Строка `name` в наборе выделения? Чистая обёртка над [`fs_sel_names`] —
+/// ей пользуются отрисовка строк и меню.
+fn fs_is_selected(fs: &FsExplorer, name: &str) -> bool {
+    fs_sel_names(fs).iter().any(|n| n == name)
+}
+
+/// Клик по строке `idx` показанного списка `names` — вся логика множественного
+/// выделения, как в «Проводнике»:
+///
+/// - **обычный клик**: выделение схлопывается к строке, якорь = она же;
+/// - **Ctrl**: переключить строку в наборе — добавленная становится основной
+///   и якорем, снятая основная перекладывается последней из набора (или
+///   опустошает его), снятая неосновная просто уходит;
+/// - **Shift**: диапазон от якоря до кликнутой (в обе стороны), якорь не
+///   меняется; якоря нет — как обычный клик.
+///
+/// Возвращает `(sel, extra, anchor)`. Чистая функция — юнит-тесты гоняют её
+/// без окна, без IPC и без `FsExplorer` вообще.
+fn fs_select(
+    names: &[&str],
+    sel: Option<String>,
+    mut extra: Vec<String>,
+    anchor: Option<String>,
+    idx: usize,
+    ctrl: bool,
+    shift: bool,
+) -> (Option<String>, Vec<String>, Option<String>) {
+    let Some(clicked) = names.get(idx).map(|s| s.to_string()) else {
+        // Клик за пределами списка (гонка с перерисовкой) — ничего не меняем.
+        return (sel, extra, anchor);
+    };
+    if shift {
+        let base = anchor
+            .as_deref()
+            .and_then(|a| names.iter().position(|n| *n == a));
+        let Some(base) = base else {
+            // Без якоря Shift ведёт себя как обычный клик — как и в Windows,
+            // где расширение начинается только от последнего «обычного» клика.
+            return (Some(clicked.clone()), Vec::new(), Some(clicked));
+        };
+        let (lo, hi) = if base <= idx { (base, idx) } else { (idx, base) };
+        let range: Vec<String> = names[lo..=hi].iter().map(|s| s.to_string()).collect();
+        let mut rest: Vec<String> = range.into_iter().filter(|n| *n != clicked).collect();
+        rest.shrink_to_fit();
+        return (Some(clicked), rest, anchor);
+    }
+    if ctrl {
+        if sel.as_deref() == Some(clicked.as_str()) {
+            // Снятие основной: её место занимает последняя добавленная.
+            let next = extra.pop();
+            let anchor = if anchor.as_deref() == Some(clicked.as_str()) {
+                next.clone().or_else(|| extra.last().cloned())
+            } else {
+                anchor
+            };
+            return (next, extra, anchor);
+        }
+        if let Some(pos) = extra.iter().position(|n| *n == clicked) {
+            extra.remove(pos);
+            let anchor = if anchor.as_deref() == Some(clicked.as_str()) {
+                sel.clone()
+            } else {
+                anchor
+            };
+            return (sel, extra, anchor);
+        }
+        // Добавление: кликнутая становится основной, прежний набор уходит в
+        // `extra` — порядок кликов сохраняется.
+        let mut rest = extra;
+        if let Some(old) = sel {
+            rest.push(old);
+        }
+        return (Some(clicked.clone()), rest, Some(clicked));
+    }
+    (Some(clicked.clone()), Vec::new(), Some(clicked))
+}
+
+/// Правый клик (или пункт меню) по строке **вне** набора: как в Windows, набор
+/// схлопывается к этой строке — иначе «Переименовать»/«Удалить» из меню
+/// сработали бы по чужому выделению. Строка уже в наборе? Набор не трогаем:
+/// вырезать/удалить можно и всё выделение сразу.
+fn fs_focus_row(fs: &mut FsExplorer, name: &str) {
+    if fs_is_selected(fs, name) {
+        return;
+    }
+    fs.sel = Some(name.to_string());
+    fs.extra.clear();
+    fs.anchor = Some(name.to_string());
+    fs.confirm = None;
+}
+
 /// Что выбрано — для статусной строки, как в «Проводнике» («1 элемент выбрано,
 /// 4.5 КБ»). `None`, если выделения нет или его уже нет в показанном списке
 /// (после смены каталога выделение чистится, так что «призрака» не бывает —
@@ -831,16 +1039,43 @@ fn fs_unused_name(view: &[FsEntry], base: &str) -> String {
 ///
 /// Чистая функция (без рендера и IPC) — гоняется юнит-тестами.
 fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
-    let name = fs.sel.as_deref()?;
-    let e = fs.view.iter().find(|e| e.name == name)?;
-    let detail = if e.is_drive() {
-        format!("{} · свободно {} из {}", e.drive_kind(), fs_bytes(e.free), fs_bytes(e.total))
-    } else if e.is_dir {
-        String::from("папка")
-    } else {
-        fs_bytes(e.size)
-    };
-    Some(format!("«{}» — {}", name, detail))
+    let names = fs_sel_names(fs);
+    if names.is_empty() {
+        return None;
+    }
+    // Одиночное выделение — прежняя строка, байт-в-байт (так её ловят тесты
+    // и так привык статус в «Проводнике»).
+    if names.len() == 1 {
+        let name = &names[0];
+        let e = fs.view.iter().find(|e| &e.name == name)?;
+        let detail = if e.is_drive() {
+            format!("{} · свободно {} из {}", e.drive_kind(), fs_bytes(e.free), fs_bytes(e.total))
+        } else if e.is_dir {
+            String::from("папка")
+        } else {
+            fs_bytes(e.size)
+        };
+        return Some(format!("«{}» — {}", name, detail));
+    }
+    // Множественное: число объектов и сумма размеров файлов. Папки в сумму
+    // не входят — их размер у нас не считается, а врать «0 Б» хуже отсутствия.
+    let mut bytes = 0u64;
+    for n in &names {
+        if let Some(e) = fs.view.iter().find(|e| &e.name == n) {
+            if !e.is_dir {
+                bytes += e.size;
+            }
+        }
+    }
+    let mut text = format!(
+        "{} {}",
+        names.len(),
+        fs_plural(names.len(), "объект", "объекта", "объектов")
+    );
+    if bytes > 0 {
+        text.push_str(&format!(" · {}", fs_bytes(bytes)));
+    }
+    Some(text)
 }
 
 // ─── Клавиши окна ───────────────────────────────────────────────────────────
@@ -888,6 +1123,7 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut hist_back = false;
     let mut hist_fwd = false;
     let mut addr_focus = false;
+    let mut select_all = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -918,6 +1154,8 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         clip_copy = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
         clip_cut = i.consume_key(egui::Modifiers::COMMAND, egui::Key::X);
         clip_paste = i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
+        // Ctrl+A — весь показанный список (применение ниже, после потребления).
+        select_all = i.consume_key(egui::Modifiers::COMMAND, egui::Key::A);
         // Alt+Enter — «Свойства», как в проводнике. Модификатор обязан быть
         // ровно ALT: без этого строка перехватила бы и голый Enter. Чтение
         // глобального хоткея стола идёт **до** окон, но оно тоже пропускает
@@ -930,9 +1168,9 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         fs_reload(fs); // занятость проверяет `fs_spawn`, статус сам скажет
     }
     if esc {
-        // Снимает и выделение, и метку удаления — как «Отмена» в Windows.
-        fs.sel = None;
-        fs.confirm = None;
+        // Снимает и выделение (весь набор с якорем), и метку удаления —
+        // как «Отмена» в Windows.
+        fs_clear_sel(fs);
     }
     if rename {
         if let Some(name) = fs.sel.clone() {
@@ -942,7 +1180,7 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         }
     }
     if del {
-        fs_delete_key(fs);
+        fs_delete_rows(fs, &fs_sel_names(fs));
     }
     if up || down {
         fs_sel_move(fs, if up { -1 } else { 1 });
@@ -979,38 +1217,78 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     }
     // Ctrl+C/X/V — в том же порядке, что и в «Проводнике»: копирование
     // оставляет буфер, перенос гасит его при успешной вставке (`fs_paste`).
+    // Оба работают по **всему** набору выделения.
     if clip_copy {
-        if let Some(name) = fs.sel.clone() {
-            fs_clip_set(fs, &name, false);
-        }
+        fs_copy_path(fs, false);
     }
     if clip_cut {
-        if let Some(name) = fs.sel.clone() {
-            fs_clip_set(fs, &name, true);
-        }
+        fs_copy_path(fs, true);
     }
     if clip_paste {
         fs_paste(fs);
     }
+    if select_all {
+        // Ctrl+A — всё показанное (именно показанное: скрытое и отфильтрованное
+        // в набор не попадает, как и в проводнике с активным поиском).
+        let names: Vec<String> = fs.view.iter().map(|e| e.name.clone()).collect();
+        if !names.is_empty() {
+            fs.anchor = Some(names[0].clone());
+            fs.sel = Some(names[0].clone());
+            fs.extra = names.into_iter().skip(1).collect();
+            fs.confirm = None;
+        }
+    }
 }
 
-/// Delete — та же двухступенчатость, что у кнопки «✕ Удалить»: песочницы нет,
-/// и один щелчок не должен уносить дерево. Первый вызов метит цель (и красит
-/// кнопку в «✓ Точно …»), второй — выполняет. Отмена — Esc или смена выделения.
-fn fs_delete_key(fs: &mut FsExplorer) {
-    let sel = match &fs.sel {
-        Some(n) => n.clone(),
-        None => return,
-    };
-    if fs.confirm.as_deref() == Some(sel.as_str()) {
+/// Массовое удаление: весь набор `names` — в очередь [`FsExplorer::queue`],
+/// как только горит метка `confirm` (второй Delete/кнопка). Ядро отвечает по
+/// одному запросу, дальше очередь разбирает [`fs_apply_reply`].
+///
+/// Первый вызов только метит (и красит кнопку в «✓ Точно …»), второй —
+/// выполняет; отмена — Esc, смена выделения или [`fs_prune_sel`].
+fn fs_delete_rows(fs: &mut FsExplorer, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    if fs.confirm.as_deref() == Some(names) {
         fs.confirm = None;
-        let path = fs_join(&fs.path, &sel);
-        fs_spawn(fs, Request::FsDelete { path }, FsKind::Mutating { clear_sel: true });
+        let reqs = names
+            .iter()
+            .map(|n| Request::FsDelete {
+                path: fs_join(&fs.path, n),
+            })
+            .collect();
+        fs_spawn_batch(fs, reqs, true);
     } else if !fs.busy {
-        fs.confirm = Some(sel.clone());
-        fs.status = format!("Delete ещё раз — удалить «{}».", sel);
+        fs.confirm = Some(names.to_vec());
+        fs.status = format!(
+            "Delete ещё раз — удалить {}.",
+            fs_sel_phrase(names)
+        );
         fs.failed = false;
     }
+}
+
+/// Обращение к набору для статусной строки: ««a»», ««a» и «b»» либо
+/// «N объектов» на длинном списке (перечислять десятки имён — только шум).
+fn fs_sel_phrase(names: &[String]) -> String {
+    match names.len() {
+        0 => String::from("ничего"),
+        1 => format!("«{}»", names[0]),
+        2 => format!("«{}» и «{}»", names[0], names[1]),
+        n => format!("{} {}", n, fs_plural(n, "объект", "объекта", "объектов")),
+    }
+}
+
+/// Копировать путь/спросить ИИ — в буфер обмена шлются **все выделенные пути**
+/// одним списком: Ctrl+C в проводнике работает ровно так. Пустое выделение —
+/// тихий no-op (сочетание могло прийти, пока курсор уже ушёл со списка).
+fn fs_copy_path(fs: &mut FsExplorer, cut: bool) {
+    let names = fs_sel_names(fs);
+    if names.is_empty() {
+        return;
+    }
+    fs_clip_set(fs, &names, cut);
 }
 
 /// Перенос выделения по **показанному** виду, а не по `entries`: порядок
@@ -1042,17 +1320,25 @@ fn fs_sel_edge(fs: &mut FsExplorer, to_end: bool) {
     fs_sel_at(fs, idx);
 }
 
-/// Ставит выделение на строку `idx` показанного вида, если оно там ещё не
-/// стоит: снимает метку удаления и просит доскроллить строку в кадр.
+/// Ставит выделение на строку `idx` показанного вида. Стрелка — это
+/// навигация, а не расширение: набор схлопывается к строке, якорь едет вместе
+/// с ней (в Windows стрелка тоже снимает Ctrl-выделение). Снимает метку
+/// удаления и просит доскроллить строку в кадр, если она реально сменилась.
 fn fs_sel_at(fs: &mut FsExplorer, idx: usize) {
     let name = fs.view[idx].name.clone();
-    if fs.sel.as_deref() != Some(name.as_str()) {
+    let changed = fs.sel.as_deref() != Some(name.as_str());
+    if !changed && fs.extra.is_empty() {
+        return;
+    }
+    if changed {
         // Смена выделения снимает метку удаления — иначе второй Delete стёр бы
         // уже другую цель (та же правило, что в `fs_row_actions`).
         fs.confirm = None;
-        fs.sel = Some(name);
         fs.scroll_to_sel = true;
     }
+    fs.anchor = Some(name.clone());
+    fs.sel = Some(name);
+    fs.extra.clear();
 }
 
 // ─── Буфер обмена: Ctrl+C / Ctrl+X / Ctrl+V ─────────────────────────────────
@@ -1064,18 +1350,32 @@ fn fs_sel_at(fs: &mut FsExplorer, idx: usize) {
 /// что видел человек (в Windows ровно так — вырезал в одном дереве, вставил
 /// в другом). Корень диска не кладём: копировать его ядро запрещает, а буфер,
 /// который падает при каждой вставке, хуже честного отказа уже сейчас.
-fn fs_clip_set(fs: &mut FsExplorer, name: &str, cut: bool) {
-    let path = fs_join(&fs.path, name);
-    if Path::new(&path).parent().is_none() {
+fn fs_clip_set(fs: &mut FsExplorer, names: &[String], cut: bool) {
+    // Только реальные каталоги (пустое имя = «Этот компьютер») и никаких корней
+    // диска: копировать их ядро запрещает, а буфер, падающий при каждой вставке,
+    // хуже честного отказа уже сейчас.
+    let paths: Vec<String> = names
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| fs_join(&fs.path, n))
+        .filter(|p| Path::new(p).parent().is_some())
+        .collect();
+    if paths.is_empty() {
         fs.status = String::from("Корень диска в буфер не кладём — копировать его нельзя.");
         fs.failed = false;
         return;
     }
-    fs.clip = Some(FsClip { path, cut });
+    let skipped = names.len() - paths.len();
+    fs.clip = Some(FsClip { paths, cut });
     fs.status = format!(
-        "{}: «{}» — вставьте в любой каталог (Ctrl+V).",
+        "{} {} — вставьте в любой каталог (Ctrl+V).{}",
         if cut { "Вырезано" } else { "Скопировано" },
-        name
+        fs_plural(names.len(), "объект", "объекта", "объектов"),
+        if skipped > 0 {
+            format!(" Корней диска в наборе: {} — пропущены.", skipped)
+        } else {
+            String::new()
+        }
     );
     fs.failed = false;
 }
@@ -1085,9 +1385,10 @@ fn fs_clip_set(fs: &mut FsExplorer, name: &str, cut: bool) {
 /// подсказку. Сравнение по полному пути и без регистра — в Windows регистр
 /// путей не значим, а ядро может вернуть его в другом виде.
 fn fs_is_cut(fs: &FsExplorer, name: &str) -> bool {
+    let path = fs_join(&fs.path, name);
     fs.clip
         .as_ref()
-        .is_some_and(|c| c.cut && fs_join(&fs.path, name).eq_ignore_ascii_case(&c.path))
+        .is_some_and(|c| c.cut && c.paths.iter().any(|p| p.eq_ignore_ascii_case(&path)))
 }
 
 /// Полный путь вставки: текущий каталог + **имя** источника из буфера.
@@ -1127,33 +1428,39 @@ fn fs_paste(fs: &mut FsExplorer) {
         fs.failed = false;
         return;
     }
-    let dst = fs_paste_dst(&fs.path, &clip.path);
-    if dst.eq_ignore_ascii_case(&clip.path) {
-        fs.status = String::from("Источник уже в этом каталоге — вставлять некуда.");
+    let mut reqs = Vec::new();
+    let mut same_dir = 0usize;
+    for src in &clip.paths {
+        let dst = fs_paste_dst(&fs.path, src);
+        if dst.eq_ignore_ascii_case(src) {
+            // Источник уже здесь — вставлять некуда (не ошибка, а no-op, как
+            // в Windows, где такой пункт в меню просто неактивен).
+            same_dir += 1;
+            continue;
+        }
+        reqs.push(if clip.cut {
+            Request::FsRename {
+                from: src.clone(),
+                to: dst,
+            }
+        } else {
+            Request::FsCopy {
+                src: src.clone(),
+                dst,
+            }
+        });
+    }
+    if reqs.is_empty() {
+        fs.status = if same_dir > 0 {
+            String::from("Источник уже в этом каталоге — вставлять некуда.")
+        } else {
+            String::from("В буфере нечего вставлять.")
+        };
         fs.failed = false;
         return;
     }
     fs.clip_cut_on_ok = clip.cut;
-    let started = if clip.cut {
-        fs_spawn(
-            fs,
-            Request::FsRename {
-                from: clip.path,
-                to: dst,
-            },
-            FsKind::Mutating { clear_sel: false },
-        )
-    } else {
-        fs_spawn(
-            fs,
-            Request::FsCopy {
-                src: clip.path,
-                dst,
-            },
-            FsKind::Mutating { clear_sel: false },
-        )
-    };
-    if !started {
+    if !fs_spawn_batch(fs, reqs, false) {
         // Запрос не ушёл — ответа не будет вовсе, флаг висеть не должен.
         fs.clip_cut_on_ok = false;
     }
@@ -1448,16 +1755,24 @@ fn fs_row_actions(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                 fs_paste(fs);
             }
             ui.separator();
-            // Клонируем имя сразу: ниже идёт `&mut fs`, а цикл по entries
-            // держал бы на него заимствование.
-            let sel_name = fs.sel.clone();
-            let has_sel = sel_name.is_some();
+            // Клонируем набор сразу: ниже идёт `&mut fs`, а цикл по entries
+            // держал бы на него заимствование. `sel` — основная строка, она же
+            // цель для одиночных действий (переименование, «Админ»).
+            let sel_names = fs_sel_names(fs);
+            let has_sel = !sel_names.is_empty();
+            // Одиночные действия работают только с ровно одной строкой —
+            // множественное переименование в «Проводнике» не было и у нас нет.
+            let single = if sel_names.len() == 1 {
+                Some(sel_names[0].clone())
+            } else {
+                None
+            };
             if ui
-                .add_enabled(has_sel && !fs.busy, egui::Button::new("→ Переименовать"))
+                .add_enabled(single.is_some() && !fs.busy, egui::Button::new("→ Переименовать"))
                 .clicked()
             {
                 // По ссылке: имя нужно ещё ниже, в ветке «Удалить».
-                if let Some(name) = &sel_name {
+                if let Some(name) = &single {
                     if let Some(new_name) = fs_named_input(fs, "Введите новое имя.") {
                         let from = fs_join(&fs.path, name);
                         let to = fs_join(&fs.path, &new_name);
@@ -1471,42 +1786,29 @@ fn fs_row_actions(ui: &mut egui::Ui, fs: &mut FsExplorer) {
             }
             // Удаление в два клика. Песочницы больше нет (корень — все диски),
             // поэтому один щелчок по выделенной строке мог бы унести дерево
-            // целиком; первый клик только метит цель и красит кнопку.
+            // целиком; первый клик только метит **весь набор** и красит
+            // кнопку. Логика общая с Delete — см. `fs_delete_rows`.
             let armed = fs.confirm.clone();
             let del_label = match &armed {
-                Some(n) if sel_name.as_deref() == Some(n.as_str()) => {
-                    format!("✓ Точно «{}»?", n)
-                }
+                Some(c) if c == &sel_names => format!("✓ Точно {}?", fs_sel_phrase(c)),
                 _ => String::from("✕ Удалить"),
             };
             if ui
                 .add_enabled(has_sel && !fs.busy, egui::Button::new(del_label))
                 .clicked()
             {
-                if let Some(name) = sel_name.clone() {
-                    if armed.as_deref() != Some(name.as_str()) {
-                        fs.confirm = Some(name);
-                    } else {
-                        fs.confirm = None;
-                        let path = fs_join(&fs.path, &name);
-                        fs_spawn(
-                            fs,
-                            Request::FsDelete { path },
-                            FsKind::Mutating { clear_sel: true },
-                        );
-                    }
-                }
+                fs_delete_rows(fs, &sel_names);
             }
             // Запуск от имени администратора — то же, что «ПКМ → Запуск от имени
             // администратора» в Windows: C#-мост (vlaunch runas) шлёт ShellExecute
             // с verb'ом runas, UAC-диалог системы подтверждает сам пользователь.
             // Показываем только для запускаемых расширений и только когда выделен
             // файл; ответ запроса ждёт, пока UAC не закроется.
-            let exec_ext = sel_name
+            let exec_ext = single
                 .as_deref()
                 .and_then(|n| n.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()))
                 .unwrap_or_default();
-            let can_admin = has_sel
+            let can_admin = single.is_some()
                 && !fs.busy
                 && ["exe", "bat", "cmd", "ps1", "py"].contains(&exec_ext.as_str());
             if ui
@@ -1514,7 +1816,7 @@ fn fs_row_actions(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                 .on_hover_text("Запуск от имени администратора (UAC)")
                 .clicked()
             {
-                if let Some(name) = sel_name.clone() {
+                if let Some(name) = single.clone() {
                     let path = fs_join(&fs.path, &name);
                     fs_spawn(
                         fs,
@@ -1716,12 +2018,17 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         // (имя, вырезать?) — пункт работает по строке, над
                         // которой меню открылось, а не по выделению.
                         let mut m_clip: Option<(String, bool)> = None;
-                        for e in &fs.view {
+                        // Клик по строке откладывается до конца цикла — как и
+                        // двойной клик: `fs_select` берёт `&mut fs` целиком,
+                        // а цикл держит на `view` заимствование. Индекс —
+                        // по позиции в **показанном** виде (сортировка решает).
+                        let mut click: Option<(usize, bool, bool)> = None;
+                        for (idx, e) in fs.view.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(w, LIST_ROW_H),
                                 egui::Sense::click(),
                             );
-                            let selected = fs.sel.as_deref() == Some(e.name.as_str());
+                            let selected = fs_is_selected(fs, &e.name);
                             if selected {
                                 ui.painter().rect_filled(
                                     rect,
@@ -1865,12 +2172,13 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             let resp = resp.on_hover_text(tip);
 
                             if resp.clicked() {
-                                // Смена выделения снимает метку «Удалить» —
-                                // иначе второй клик стёр бы уже другую цель.
-                                if fs.sel.as_deref() != Some(e.name.as_str()) {
-                                    fs.confirm = None;
-                                }
-                                fs.sel = Some(e.name.clone());
+                                // Ctrl/Shift читаем здесь же: к моменту
+                                // применения клавиши могли отпуститься.
+                                click = Some((
+                                    idx,
+                                    ui.input(|i| i.modifiers.ctrl),
+                                    ui.input(|i| i.modifiers.shift),
+                                ));
                                 // Клик — по строке и так видимой; доскролла
                                 // не просим, иначе список дёрнулся бы к центру.
                                 fs.scroll_to_sel = false;
@@ -1944,6 +2252,30 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                                 }
                             });
                         }
+                        // Применение клика — уже вне цикла (`fs_select`
+                        // меняет `&mut fs` целиком). Метка удаления снимается,
+                        // если набор изменился: второй Delete стёр бы уже
+                        // другую цель.
+                        if let Some((idx, ctrl, shift)) = click {
+                            let names: Vec<&str> =
+                                fs.view.iter().map(|e| e.name.as_str()).collect();
+                            let before = fs_sel_names(fs);
+                            let (sel, extra, anchor) = fs_select(
+                                &names,
+                                fs.sel.clone(),
+                                fs.extra.clone(),
+                                fs.anchor.clone(),
+                                idx,
+                                ctrl,
+                                shift,
+                            );
+                            fs.sel = sel;
+                            fs.extra = extra;
+                            fs.anchor = anchor;
+                            if fs_sel_names(fs) != before {
+                                fs.confirm = None;
+                            }
+                        }
                         if let Some(d) = enter {
                             fs_enter(fs, &d);
                         }
@@ -1959,6 +2291,10 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                         }
                         // Пункты контекстного меню — здесь же, после цикла.
                         if let Some(name) = m_rename {
+                            // Строка вне набора — набор схлопывается к ней
+                            // (иначе F2/переименование работали бы по чужой
+                            // основной строке — см. `fs_focus_row`).
+                            fs_focus_row(fs, &name);
                             fs.input = name.clone();
                             fs.status = format!(
                                 "Новое имя для «{}» — в строке ввода, затем «→ Переименовать».",
@@ -1967,16 +2303,11 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             fs.failed = false;
                         }
                         if let Some(name) = m_delete {
-                            // Тот же порядок «в два шага», что у кнопки: меню
-                            // только метит цель (и красит кнопку), подтверждает
-                            // уже сама кнопка — см. `fs_row_actions`.
-                            fs.sel = Some(name.clone());
-                            fs.confirm = Some(name.clone());
-                            fs.status = format!(
-                                "«✕ Удалить» подтвердит удаление «{}» — нажмите ещё раз.",
-                                name
-                            );
-                            fs.failed = false;
+                            // ПКМ-удаление ставит набор на строку, над которой
+                            // меню открылось, и сразу метит её: подтвердит уже
+                            // сама кнопка или второй Delete — `fs_delete_rows`.
+                            fs_focus_row(fs, &name);
+                            fs_delete_rows(fs, &fs_sel_names(fs));
                         }
                         if let Some(name) = m_copy {
                             let path = fs_join(&fs.path, &name);
@@ -1994,16 +2325,13 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             fs_props_open(fs, &name);
                         }
                         if let Some((name, cut)) = m_clip {
-                            // Правый клик выделение не меняет (см. `resp.clicked`
-                            // выше) — но буфер берётся **из** выделения, поэтому
-                            // строка, над которой открылось меню, и становится
-                            // выделенной: один источник правды, метка удаления
-                            // при смене цели снимается.
-                            if fs.sel.as_deref() != Some(name.as_str()) {
-                                fs.confirm = None;
-                            }
-                            fs.sel = Some(name.clone());
-                            fs_clip_set(fs, &name, cut);
+                            // Правый клик выделение не меняет — но буфер берётся
+                            // из набора, поэтому строка, над которой меню
+                            // открылось, сначала становится выделенной (уже в
+                            // наборе? набор сохраняется — вырезать можно и всё).
+                            fs_focus_row(fs, &name);
+                            let names = fs_sel_names(fs);
+                            fs_clip_set(fs, &names, cut);
                         }
 
                         // Пустое место списка — «Проводник» и тут говорит:
@@ -2019,9 +2347,9 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             ui.allocate_exact_size(egui::vec2(w, fill_h), egui::Sense::click());
                         if fill.clicked() {
                             // Смена выделения снимает метку удаления — та же
-                            // правило, что и в строках списка.
-                            fs.sel = None;
-                            fs.confirm = None;
+                            // правило, что и в строках списка (и весь набор
+                            // сразу, включая якорь).
+                            fs_clear_sel(fs);
                         }
                         let mut e_refresh = false;
                         let mut e_up = false;
@@ -2564,9 +2892,14 @@ mod tests {
         fs.entries = vec![e("victim.txt", false, 1, 0, 0), e("other.txt", false, 2, 0, 0)];
         fs_rebuild_view(&mut fs);
         fs.sel = Some(String::from("victim.txt"));
+        let names = fs_sel_names(&fs);
 
-        fs_delete_key(&mut fs);
-        assert_eq!(fs.confirm.as_deref(), Some("victim.txt"), "первый Delete только метит");
+        fs_delete_rows(&mut fs, &names);
+        assert_eq!(
+            fs.confirm,
+            Some(vec![String::from("victim.txt")]),
+            "первый Delete только метит"
+        );
         assert!(fs.pending.is_none(), "и ничего не отправляет");
 
         // Вид отсортирован по имени: other(0) < victim(1), значит назад.
@@ -2649,6 +2982,122 @@ mod tests {
 
         fs.sel = Some(String::from("нет_такого"));
         assert!(fs_sel_info(&fs).is_none(), "чужое имя не выдаём за выделение");
+    }
+
+    /// Семантика кликов «Проводника» целиком — чистая функция [`fs_select`]:
+    /// обычный клик схлопывает, Ctrl переключает, Shift тянет диапазон.
+    #[test]
+    fn select_plain_ctrl_shift_click() {
+        let names = ["a", "b", "c", "d"];
+
+        // Обычный клик: набор схлопывается к строке, якорь = она же.
+        let (sel, extra, anchor) = fs_select(&names, None, Vec::new(), None, 2, false, false);
+        assert_eq!(sel.as_deref(), Some("c"));
+        assert!(extra.is_empty());
+        assert_eq!(anchor.as_deref(), Some("c"));
+
+        // Ctrl по новой строке: добавляет, кликнутая становится основной,
+        // прежняя основная уходит в набор.
+        let (sel, extra, anchor) =
+            fs_select(&names, Some("c".into()), Vec::new(), Some("c".into()), 0, true, false);
+        assert_eq!(sel.as_deref(), Some("a"), "кликнутая — основная");
+        assert_eq!(extra, vec!["c".to_string()]);
+        assert_eq!(anchor.as_deref(), Some("a"), "Ctrl меняет якорь");
+
+        // Ctrl по уже основной: снимает, место занимает последняя добавленная.
+        let (sel, extra, _) =
+            fs_select(&names, Some("a".into()), vec!["c".into(), "b".into()], Some("a".into()), 0, true, false);
+        assert_eq!(sel.as_deref(), Some("b"));
+        assert_eq!(extra, vec!["c".to_string()]);
+
+        // Ctrl по неосновной из набора: просто снимает её, основная та же.
+        let (sel, extra, _) =
+            fs_select(&names, Some("a".into()), vec!["c".into()], Some("a".into()), 2, true, false);
+        assert_eq!(sel.as_deref(), Some("a"));
+        assert!(extra.is_empty());
+
+        // Shift: диапазон от якоря до кликнутой, якорь не меняется.
+        let (sel, extra, anchor) =
+            fs_select(&names, Some("b".into()), Vec::new(), Some("b".into()), 3, false, true);
+        assert_eq!(sel.as_deref(), Some("d"), "кликнутая — основная");
+        assert_eq!(extra, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(anchor.as_deref(), Some("b"));
+
+        // Shift назад (клик левее якоря) — тот же диапазон в обратную
+        // сторону: якорь b, клик по a → [a, b], вырезаем кликнутую.
+        let (sel, extra, _) =
+            fs_select(&names, Some("b".into()), Vec::new(), Some("b".into()), 0, false, true);
+        assert_eq!(sel.as_deref(), Some("a"));
+        assert_eq!(extra, vec!["b".to_string()]);
+
+        // Shift без якоря — как обычный клик.
+        let (sel, extra, anchor) = fs_select(&names, None, Vec::new(), None, 1, false, true);
+        assert_eq!(sel.as_deref(), Some("b"));
+        assert!(extra.is_empty());
+        assert_eq!(anchor.as_deref(), Some("b"));
+
+        // Клик за пределами списка — ничего не меняем (гонка с перерисовкой).
+        let (sel, extra, anchor) =
+            fs_select(&names, Some("a".into()), vec!["c".into()], Some("a".into()), 9, false, false);
+        assert_eq!(sel.as_deref(), Some("a"));
+        assert_eq!(extra, vec!["c".to_string()]);
+        assert_eq!(anchor.as_deref(), Some("a"));
+    }
+
+    /// Чистка выделения при пересборке вида: невидимые строки выпадают из
+    /// набора и якоря, инвариант «набор пуст ⇔ sel = None» держится, а метка
+    /// удаления снимается, когда набор изменился.
+    #[test]
+    fn prune_sel_keeps_the_set_invariant() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![e("a", false, 1, 0, 0), e("b", false, 2, 0, 0), e("c", false, 3, 0, 0)];
+        fs_rebuild_view(&mut fs);
+        fs.sel = Some(String::from("a"));
+        fs.extra = vec![String::from("b"), String::from("gone")];
+        fs.anchor = Some(String::from("gone"));
+        fs.confirm = Some(vec![String::from("a"), String::from("b"), String::from("gone")]);
+
+        fs_prune_sel(&mut fs);
+        assert!(fs.anchor.is_none(), "якорь-призрак выпал из вида");
+        assert_eq!(fs.sel.as_deref(), Some("a"));
+        assert_eq!(fs.extra, vec![String::from("b")]);
+        assert!(
+            fs.confirm.is_none(),
+            "набор уменьшился — метка удаления не должна врать"
+        );
+
+        // Основная строка ушла, а `extra` остался: инвариант восстанавливается
+        // переносом первой добавленной в основную.
+        fs.sel = Some(String::from("gone"));
+        fs.extra = vec![String::from("c")];
+        fs.anchor = None;
+        fs.confirm = None;
+        fs_prune_sel(&mut fs);
+        assert_eq!(fs.sel.as_deref(), Some("c"), "набор непуст — sel обязателен");
+        assert!(fs.extra.is_empty());
+    }
+
+    /// Статусная строка при множественном выделении: число объектов и сумма
+    /// размеров **файлов** (папки в сумму не входят — их размер не считаем).
+    #[test]
+    fn sel_info_counts_a_multi_selection() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![
+            e("a.txt", false, 40, 0, 0),
+            e("b.txt", false, 2, 0, 0),
+            e("src", true, 0, 0, 0),
+        ];
+        fs_rebuild_view(&mut fs);
+        fs.sel = Some(String::from("a.txt"));
+        fs.extra = vec![String::from("b.txt"), String::from("src")];
+        assert_eq!(
+            fs_sel_info(&fs).as_deref(),
+            Some("3 объекта · 42 Б"),
+            "папка в сумму не входит"
+        );
+
+        fs.extra.push(String::from("d.txt")); // невидимая — в набор не попадает
+        assert_eq!(fs_sel_info(&fs).as_deref(), Some("3 объекта · 42 Б"));
     }
 
     /// Home/End прыгают на крайние строки **показанного** вида и просят
@@ -2759,7 +3208,7 @@ mod tests {
         fs.entries = vec![e("alpha.txt", false, 1, 0, 0), e("beta.txt", false, 2, 0, 0)];
         fs_rebuild_view(&mut fs);
         fs.sel = Some(String::from("alpha.txt"));
-        fs.confirm = Some(String::from("alpha.txt"));
+        fs.confirm = Some(vec![String::from("alpha.txt")]);
 
         fs.query = String::from("beta");
         fs_query_changed(&mut fs);
@@ -2932,15 +3381,49 @@ mod tests {
     #[test]
     fn clip_set_refuses_drive_root() {
         let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
-        fs_clip_set(&mut fs, r"C:\", false);
+        fs_clip_set(&mut fs, &[String::from(r"C:\")], false);
         assert!(fs.clip.is_none());
         assert!(!fs.failed, "отказ — не ошибка ядра, красным не красим");
 
         fs.path = String::from(r"C:\docs");
-        fs_clip_set(&mut fs, "a.txt", true);
+        fs_clip_set(&mut fs, &[String::from("a.txt")], true);
         let clip = fs.clip.as_ref().expect("файл в буфер кладётся");
-        assert_eq!(clip.path, r"C:\docs\a.txt");
+        assert_eq!(clip.paths, vec![r"C:\docs\a.txt".to_string()]);
         assert!(clip.cut, "Ctrl+X помечает перенос");
+    }
+
+    /// Множественный буфер: несколько путей, корни дисков отфильтровываются
+    /// поодиночке (один плохой не портит весь набор), счёт в статусе честный.
+    #[test]
+    fn clip_set_takes_the_whole_selection() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.path = String::from(r"C:\docs");
+        fs_clip_set(
+            &mut fs,
+            &[String::from("a.txt"), String::from("sub")],
+            false,
+        );
+        let clip = fs.clip.as_ref().expect("набор кладётся");
+        assert_eq!(
+            clip.paths,
+            vec![
+                r"C:\docs\a.txt".to_string(),
+                r"C:\docs\sub".to_string()
+            ]
+        );
+        assert!(!clip.cut);
+
+        // Диск + файл: диск отбрасывается, файл остаётся, статус говорит про
+        // пропущенный корень. Каталог здесь «Этот компьютер» — у него путя нет,
+        // имя файла и есть путь (как у диска).
+        fs.clip = None;
+        fs.path = String::new();
+        fs_clip_set(&mut fs, &[String::from(r"C:\"), String::from(r"D:\")], false);
+        assert!(fs.clip.is_none(), "одни корни — в буфер нечего класть");
+        fs_clip_set(&mut fs, &[String::from(r"C:\"), String::from("file.txt")], false);
+        let clip = fs.clip.as_ref().expect("файл пережил отсев корня");
+        assert_eq!(clip.paths, vec![String::from("file.txt")]);
+        assert!(fs.status.contains("пропущены"));
     }
 
     /// Три отказа вставки **без IPC**: пустой буфер, «Этот компьютер»
@@ -2954,11 +3437,14 @@ mod tests {
         assert!(fs.status.contains("Буфер обмена пуст"));
 
         fs.clip = Some(FsClip {
-            path: String::from(r"D:\src\a.txt"),
+            paths: vec![String::from(r"D:\src\a.txt")],
             cut: true,
         });
         fs_paste(&mut fs);
-        assert_eq!(fs.clip.as_ref().unwrap().path, r"D:\src\a.txt");
+        assert_eq!(
+            fs.clip.as_ref().unwrap().paths,
+            vec![r"D:\src\a.txt".to_string()]
+        );
         assert!(fs.status.contains("Этот компьютер"));
         assert!(!fs.clip_cut_on_ok);
 
@@ -2967,6 +3453,43 @@ mod tests {
         fs_paste(&mut fs);
         assert!(fs.clip.is_some(), "отказ по занятости буфер не гасит");
         assert!(!fs.clip_cut_on_ok, "нешедший запрос флаг не оставляет");
+
+        // Источник уже в текущем каталоге — ни одного запроса, буфер цел.
+        fs.busy = false;
+        fs.clip = Some(FsClip {
+            paths: vec![String::from(r"C:\docs\a.txt")],
+            cut: false,
+        });
+        fs_paste(&mut fs);
+        assert!(fs.clip.is_some());
+        assert!(!fs.clip_cut_on_ok);
+        assert!(fs.status.contains("уже в этом каталоге"));
+        assert!(fs.pending.is_none(), "сокет не открывается");
+    }
+
+    /// Ошибка массовой операции вычищает очередь: частично выполненное
+    /// дальнейшее тащить нельзя — F5 покажет, что реально осталось. Ветка
+    /// `Mutated/Err` сокета не открывает, поэтому тест идёт без ядра.
+    #[test]
+    fn failed_mutation_drains_the_batch_queue() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.queue = vec![
+            Request::FsDelete {
+                path: String::from(r"C:\docs\a.txt"),
+            },
+            Request::FsDelete {
+                path: String::from(r"C:\docs\b.txt"),
+            },
+        ];
+        fs_apply_reply(
+            &mut fs,
+            FsReply::Mutated {
+                clear_sel: true,
+                result: Err(String::from("отказано")),
+            },
+        );
+        assert!(fs.queue.is_empty(), "остаток массовой операции снят");
+        assert!(fs.failed);
     }
 
     /// Перенос гасит буфер только при успехе; копирование — никогда.
@@ -2974,7 +3497,7 @@ mod tests {
     fn clip_settle_clears_only_a_successful_cut() {
         let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
         fs.clip = Some(FsClip {
-            path: String::from(r"D:\a.txt"),
+            paths: vec![String::from(r"D:\a.txt")],
             cut: true,
         });
         fs.clip_cut_on_ok = true;
@@ -2988,7 +3511,7 @@ mod tests {
 
         // Копирование: флаг не выставлен — гасить нечего.
         fs.clip = Some(FsClip {
-            path: String::from(r"D:\a.txt"),
+            paths: vec![String::from(r"D:\a.txt")],
             cut: false,
         });
         fs_clip_settle(&mut fs, true);
@@ -3002,7 +3525,7 @@ mod tests {
     fn failed_mutation_keeps_the_clip() {
         let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
         fs.clip = Some(FsClip {
-            path: String::from(r"D:\a.txt"),
+            paths: vec![String::from(r"D:\a.txt")],
             cut: true,
         });
         fs.clip_cut_on_ok = true;
@@ -3026,7 +3549,7 @@ mod tests {
         let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
         fs.path = String::from(r"C:\docs");
         fs.clip = Some(FsClip {
-            path: String::from(r"C:\docs\a.txt"),
+            paths: vec![String::from(r"C:\docs\a.txt")],
             cut: true,
         });
         assert!(fs_is_cut(&fs, "a.txt"));
