@@ -1104,7 +1104,8 @@ fn fs_sel_info(fs: &FsExplorer) -> Option<String> {
 /// Shift+↑/↓ — расширение набора, Home/End — на крайние строки,
 /// Backspace — вверх, Alt+←/→ — история, Ctrl+F — фокус в строку поиска,
 /// Ctrl+A — выделить всё, Ctrl+Shift+N — новая папка, Alt+D/F4 — фокус в адрес,
-/// Ctrl+C/X/V — буфер обмена, Alt+Enter — свойства выделенного.
+/// Ctrl+C/X/V — буфер обмена, Alt+Enter — свойства выделенного, буквенно-цифровой
+/// ввод — type-ahead (прыжок к следующему имени на эту букву).
 ///
 /// Гейт двойной, как в `sheets_keys` (`src/app/sheets.rs`): курсор над окном **и**
 /// `!ctx.wants_keyboard_input()` — иначе Delete стёр бы выделенное, пока
@@ -1147,6 +1148,7 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut shift_up = false;
     let mut shift_down = false;
     let mut new_folder = false;
+    let mut jump: Option<char> = None;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -1195,6 +1197,22 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         // Alt+Enter (см. `desktop.rs::handle_hotkeys`) — иначе хоткей увёл бы
         // фокус в терминал раньше, чем мы успели бы съесть событие.
         props = i.consume_key(egui::Modifiers::ALT, egui::Key::Enter);
+        // Type-ahead: буквенно-цифровой символ без Ctrl/Alt — «прыжок к
+        // первой букве имени». События — `Event::Text` (egui не имеет
+        // отдельных Key::A…Z), берём последнее за кадр: быстрый набор двух
+        // букв оставит последнюю. Модификаторы отсекаются здесь же: фокуса
+        // в TextEdit у нас уже нет (гейт сверху), а Ctrl+C/Ctrl+… текстом
+        // в `events` не приходят вовсе — проверка нужна против Alt.
+        if !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+            for ev in i.events.iter().rev() {
+                if let egui::Event::Text(s) = ev {
+                    if let Some(c) = s.chars().find(|c| c.is_alphanumeric()) {
+                        jump = Some(c);
+                        break;
+                    }
+                }
+            }
+        }
     });
 
     if refresh {
@@ -1279,6 +1297,11 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         // (`fs_new_folder`), как и кнопка.
         fs_new_folder(fs);
     }
+    if let Some(ch) = jump {
+        // Последний обработчик в кадре: схлопывает набор к строке, чьё имя
+        // начинается с `ch`, и доскролливает её — см. `fs_sel_first_char`.
+        fs_sel_first_char(fs, ch);
+    }
 }
 
 /// Массовое удаление: весь набор `names` — в очередь [`FsExplorer::queue`],
@@ -1330,6 +1353,48 @@ fn fs_copy_path(fs: &mut FsExplorer, cut: bool) {
         return;
     }
     fs_clip_set(fs, &names, cut);
+}
+
+/// Type-ahead: индекс первой строки `view`, чьё имя начинается с `ch`
+/// (без учёта регистра — латиница и кириллица), если искать **после** `cur`
+/// с закольцовкой. Кликнутая строка ищется последней: нажатие буквы остаётся
+/// на ней, когда она — единственное совпадение (как в «Проводнике»).
+fn fs_sel_by_char(view: &[FsEntry], cur: Option<usize>, ch: char) -> Option<usize> {
+    let n = view.len();
+    if n == 0 {
+        return None;
+    }
+    let start = cur.map_or(0, |i| (i + 1) % n);
+    for k in 0..n {
+        let i = (start + k) % n;
+        let Some(first) = view[i].name.chars().next() else {
+            continue; // пустое имя (не бывает, но пускать его дальше — даром)
+        };
+        if first.to_lowercase().eq(ch.to_lowercase()) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Прыжок по первой букве — схлопывает набор к найденной строке, как в
+/// «Проводнике» (не растит диапазон: type-ahead — навигация, а не выделение).
+fn fs_sel_first_char(fs: &mut FsExplorer, ch: char) {
+    let cur = fs
+        .view
+        .iter()
+        .position(|e| fs.sel.as_deref() == Some(e.name.as_str()));
+    let Some(idx) = fs_sel_by_char(&fs.view, cur, ch) else {
+        return;
+    };
+    let before = fs_sel_names(fs);
+    fs.anchor = Some(fs.view[idx].name.clone());
+    fs.sel = Some(fs.view[idx].name.clone());
+    fs.extra.clear();
+    if fs_sel_names(fs) != before {
+        fs.confirm = None;
+    }
+    fs.scroll_to_sel = true;
 }
 
 /// Перенос выделения по **показанному** виду, а не по `entries`: порядок
@@ -3345,6 +3410,65 @@ mod tests {
         fs_sel_extend(&mut empty, 1);
         assert_eq!(empty.sel.as_deref(), Some("x"));
         assert_eq!(empty.anchor.as_deref(), Some("x"));
+    }
+
+    /// Type-ahead: поиск после текущей строки с закольцовкой, без учёта
+    /// регистра (кириллица тоже); единственное совпадение — возврат к нему же.
+    #[test]
+    fn type_ahead_wraps_and_matches_case_insensitively() {
+        let view = [
+            e("Alpha.txt", false, 1, 0, 0),
+            e("beta.log", false, 2, 0, 0),
+            e("Гамма.md", false, 3, 0, 0),
+            e("alpha2.txt", false, 4, 0, 0),
+        ];
+
+        // С выделения на первом — ищем дальше: «a» найдёт alpha2, а не Alpha.
+        assert_eq!(fs_sel_by_char(&view, Some(0), 'a'), Some(3));
+        // С последней строки — закольцовка на первую.
+        assert_eq!(fs_sel_by_char(&view, Some(3), 'a'), Some(0));
+        // Выделения нет — с начала.
+        assert_eq!(fs_sel_by_char(&view, None, 'b'), Some(1));
+        // Кириллица и заглавная буква — тот же случай, что строчная.
+        assert_eq!(fs_sel_by_char(&view, Some(0), 'г'), Some(2));
+        assert_eq!(fs_sel_by_char(&view, Some(3), 'A'), Some(0));
+        // Единственное совпадение достижимо и с него же (нажатие буквы
+        // остаётся на строке, когда идти дальше больше некуда).
+        assert_eq!(fs_sel_by_char(&view, Some(1), 'b'), Some(1));
+        // Нет совпадений — None, выбор не двигается.
+        assert_eq!(fs_sel_by_char(&view, Some(0), 'z'), None);
+        assert_eq!(fs_sel_by_char(&[], None, 'a'), None);
+    }
+
+    /// Прыжок схлопывает набор к найденной строке (не растит диапазон),
+    /// двигает якорь и снимает метку удаления, если цель сменилась.
+    #[test]
+    fn type_ahead_jump_collapses_the_set() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![
+            e("readme.txt", false, 1, 0, 0),
+            e("rust.rs", false, 2, 0, 0),
+            e("notes.md", false, 3, 0, 0),
+        ];
+        fs_rebuild_view(&mut fs);
+        fs.sel = Some(String::from("readme.txt"));
+        fs.extra = vec![String::from("rust.rs")];
+        fs.anchor = Some(String::from("readme.txt"));
+        fs.confirm = Some(vec![
+            String::from("readme.txt"),
+            String::from("rust.rs"),
+        ]);
+
+        fs_sel_first_char(&mut fs, 'r'); // readme → следующее «r» — rust.rs
+        assert_eq!(fs.sel.as_deref(), Some("rust.rs"));
+        assert!(fs.extra.is_empty(), "набор схлопнут, а не расширен");
+        assert_eq!(fs.anchor.as_deref(), Some("rust.rs"));
+        assert!(fs.confirm.is_none(), "метка удаления на чужой цели снята");
+        assert!(fs.scroll_to_sel, "прыгнувшая строка доскроллена");
+
+        // Буквы, которой не бывает в списке — ничего не меняется.
+        fs_sel_first_char(&mut fs, 'z');
+        assert_eq!(fs.sel.as_deref(), Some("rust.rs"));
     }
 
     /// Home/End прыгают на крайние строки **показанного** вида и просят
