@@ -208,7 +208,8 @@ pub(super) struct FsExplorer {
     /// Кнопка «Спросить ИИ» попросила панель: готовый вопрос ждёт родителя.
     /// Как и `pending` — это флаг, а не вызов: своя панель у модуля нет.
     ask_ai: Option<String>,
-    /// Открытое окно «Свойства»: **снимок** пути и записи на момент открытия.
+    /// Открытое окно «Свойства»: **снимок** (один объект либо весь набор
+    /// выделения) на момент открытия — см. [`FsProps`].
     ///
     /// Снимок, а не ссылка на строку списка: в Windows диалог свойств переживает
     /// обновление каталога и закрывается своим крестиком, а не пропадает вместе
@@ -1246,10 +1247,9 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     }
     if props {
         // Без выделения — тихо: в Windows Alt+Enter на пустом месте тоже
-        // ничего не делает.
-        if let Some(name) = fs.sel.clone() {
-            fs_props_open(fs, &name);
-        }
+        // ничего не делает. С набором открывается сводный диалог —
+        // `fs_props_open_sel` (свойства всего выделения, как в проводнике).
+        fs_props_open_sel(fs);
     }
     // Ctrl+C/X/V — в том же порядке, что и в «Проводнике»: копирование
     // оставляет буфер, перенос гасит его при успешной вставке (`fs_paste`).
@@ -2401,7 +2401,11 @@ fn fs_pane_list(ui: &mut egui::Ui, fs: &mut FsExplorer) {
                             fs.ask_ai = Some(format!("Расскажи про {}", full));
                         }
                         if let Some(name) = m_props {
-                            fs_props_open(fs, &name);
+                            // ПКМ по чужой строке сначала ставит набор на неё
+                            // (та же дисциплина, что у удаления/буфера), дальше
+                            // — одиночный либо сводный диалог по набору.
+                            fs_focus_row(fs, &name);
+                            fs_props_open_sel(fs);
                         }
                         if let Some((name, cut)) = m_clip {
                             // Правый клик выделение не меняет — но буфер берётся
@@ -2577,26 +2581,97 @@ fn fs_row_status(ui: &mut egui::Ui, fs: &mut FsExplorer) {
 
 // ─── Окно «Свойства» ────────────────────────────────────────────────────────
 
-/// Снимок объекта для окна «Свойства»: полный путь и запись **на момент
-/// открытия**. Диалог не перечитывается при обновлении каталога — как в
-/// Windows: открытые свойства переживают F5 и закрываются своим крестиком.
-struct FsProps {
-    /// Полный путь объекта, уже без `\\?\` (`fs_pretty` — при открытии).
-    path: String,
-    /// Клон строки списка: дальше с `view` диалог не сверяется.
-    entry: FsEntry,
+/// Снимок для окна «Свойства»: один объект либо **весь набор** выделения.
+/// Снимок делается на момент открытия — диалог не перечитывается при
+/// обновлении каталога, как в Windows: открытые свойства переживают F5 и
+/// закрываются своим крестиком.
+enum FsProps {
+    /// Одиночный объект: полный путь (уже без `\\?\`, `fs_pretty` при
+    /// открытии) и клон строки списка — дальше с `view` диалог не сверяется.
+    One { path: String, entry: FsEntry },
+    /// Несколько объектов: клонированные записи набора и каталог, в котором
+    /// набор был выделен (пусто на «Этот компьютере» — строка Location не
+    /// показывается).
+    Group {
+        location: String,
+        entries: Vec<FsEntry>,
+    },
 }
 
 /// Открывает «Свойства» строки `name`. Имя ищется в **показанном** списке —
-/// пункты меню и Alt+Enter ведут только туда; неизвестное имя игнорируется
-/// (строка могла уйти под фильтр между кликом и применением).
+/// пункты меню ведут только туда; неизвестное имя игнорируется (строка могла
+/// уйти под фильтр между кликом и применением).
 fn fs_props_open(fs: &mut FsExplorer, name: &str) {
     let Some(e) = fs.view.iter().find(|e| e.name == name) else {
         return;
     };
     let full = fs_pretty(Path::new(&fs_join(&fs.path, name)));
     let entry = e.clone();
-    fs.props = Some(FsProps { path: full, entry });
+    fs.props = Some(FsProps::One { path: full, entry });
+}
+
+/// Alt+Enter — «Свойства» **всего набора**, как в «Проводнике»: одна строка —
+/// прежний одиночный диалог, несколько — сводный («12 объектов»: сколько
+/// папок, файлов и их суммарный размер). Пустое выделение ничего не делает
+/// (и открытый ранее диалог не трогает). Чистая по сокету: ни один путь не
+/// доходит до `fs_spawn`.
+fn fs_props_open_sel(fs: &mut FsExplorer) {
+    let names = fs_sel_names(fs);
+    match names.len() {
+        0 => {}
+        1 => fs_props_open(fs, &names[0]),
+        _ => {
+            let entries: Vec<FsEntry> = names
+                .iter()
+                .filter_map(|n| fs.view.iter().find(|e| &e.name == n))
+                .cloned()
+                .collect();
+            if entries.is_empty() {
+                return;
+            }
+            let location = fs.path.clone();
+            fs.props = Some(FsProps::Group {
+                location,
+                entries,
+            });
+        }
+    }
+}
+
+/// Строки сводных свойств набора: `(подпись, значение)`. Чистая функция —
+/// как и [`fs_props_rows`], гоняется юнит-тестами без окна и без IPC.
+///
+/// Размер считается **только по файлам**: у папок он у нас не вычисляется
+/// вовсе (то же правило, что у одиночных свойств), поэтому в наборе из одних
+/// папок строки размера нет — отсутствие честнее «0 Б».
+fn fs_props_group_rows(entries: &[FsEntry], location: &str) -> Vec<(String, String)> {
+    let total = entries.len();
+    let folders = entries.iter().filter(|e| e.is_dir).count();
+    let files = total - folders;
+    let bytes: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+
+    let mut rows = vec![
+        (
+            String::from("Объектов"),
+            format!(
+                "{} {}",
+                total,
+                fs_plural(total, "объект", "объекта", "объектов")
+            ),
+        ),
+        (String::from("Папок"), folders.to_string()),
+        (String::from("Файлов"), files.to_string()),
+    ];
+    if files > 0 {
+        rows.push((
+            String::from("Суммарный размер"),
+            format!("{} ({} байт)", fs_bytes(bytes), bytes),
+        ));
+    }
+    if !location.is_empty() {
+        rows.push((String::from("Расположение"), location.to_string()));
+    }
+    rows
 }
 
 /// Строки диалога свойств: `(подпись, значение)`. Чистая функция — гоняется
@@ -2692,11 +2767,35 @@ fn fs_props_rows(path: &str, e: &FsEntry) -> Vec<(String, String)> {
 /// Вызывается из `draw_fs_window` после самого окна списка; при `None`
 /// возвращается мгновенно — пустого окна «в холостую» каждый кадр нет.
 fn fs_props_window(ctx: &egui::Context, fs: &mut FsExplorer) {
-    let Some(p) = fs.props.as_mut() else {
+    let Some(props) = fs.props.as_ref() else {
         return;
     };
-    let title = format!("Свойства: {}", p.entry.name);
-    let rows = fs_props_rows(&p.path, &p.entry);
+    // Всё, что нужно кадру, вычисляется до `show`: замыкание рисует только
+    // готовые строки, а последующая запись `fs.props = None` требует, чтобы
+    // заимствование к `fs` уже кончилось.
+    let (title, rows, bar) = match props {
+        FsProps::One { path, entry } => (
+            format!("Свойства: {}", entry.name),
+            fs_props_rows(path, entry),
+            if entry.is_drive() && entry.total > 0 {
+                Some((entry.free, entry.total))
+            } else {
+                None
+            },
+        ),
+        FsProps::Group {
+            location,
+            entries,
+        } => (
+            format!(
+                "Свойства: {} {}",
+                entries.len(),
+                fs_plural(entries.len(), "объект", "объекта", "объектов")
+            ),
+            fs_props_group_rows(entries, location),
+            None,
+        ),
+    };
     let mut open = true;
     egui::Window::new(title)
         .id(egui::Id::new("fs_props_window"))
@@ -2718,10 +2817,9 @@ fn fs_props_window(ctx: &egui::Context, fs: &mut FsExplorer) {
                 });
             // Полоса свободного места диска — тот же приём, что в строке
             // списка, только крупнее: в свойствах тома Windows цифры всегда
-            // идут вместе с визуальной долей.
-            let e = &p.entry;
-            if e.is_drive() && e.total > 0 {
-                let frac = (e.free as f64 / e.total as f64).clamp(0.0, 1.0) as f32;
+            // идут вместе с визуальной долей. У сводного набора полосы нет.
+            if let Some((free, total)) = bar {
+                let frac = (free as f64 / total as f64).clamp(0.0, 1.0) as f32;
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 10.0),
                     egui::Sense::hover(),
@@ -3497,22 +3595,102 @@ mod tests {
         fs_rebuild_view(&mut fs);
 
         fs_props_open(&mut fs, "a.txt");
-        let p = fs.props.as_ref().expect("свойства открыты");
-        assert_eq!(p.path, r"C:\docs\a.txt");
-        assert_eq!(p.entry.name, "a.txt");
+        match fs.props.as_ref().expect("свойства открыты") {
+            FsProps::One { path, entry } => {
+                assert_eq!(path, r"C:\docs\a.txt");
+                assert_eq!(entry.name, "a.txt");
+            }
+            FsProps::Group { .. } => panic!("одна строка — одиночный диалог"),
+        }
 
         // Список обновился и записи больше — диалог держит свой снимок.
         fs.entries.clear();
         fs_rebuild_view(&mut fs);
-        assert_eq!(
-            fs.props.as_ref().unwrap().entry.name,
-            "a.txt",
-            "снимок переживает перечитывание каталога"
-        );
+        let snap = fs.props.as_ref().expect("снимок на месте");
+        let FsProps::One { entry, .. } = snap else {
+            panic!("снимок переживает перечитывание каталога");
+        };
+        assert_eq!(entry.name, "a.txt");
 
         // Чужое имя (например, ушедшее под фильтр) — молча ничего.
         fs_props_open(&mut fs, "пропавшая.txt");
-        assert_eq!(fs.props.as_ref().unwrap().entry.name, "a.txt");
+        let FsProps::One { entry, .. } = fs.props.as_ref().unwrap() else {
+            panic!("чужое имя не должно менять снимок");
+        };
+        assert_eq!(entry.name, "a.txt");
+    }
+
+    /// Alt+Enter по набору: две строки — сводный снимок с записями и
+    /// каталогом, одна — прежний одиночный, пусто — ничего (и открытый
+    /// диалог не закрывается). Ни один путь не доходит до сокета.
+    #[test]
+    fn props_open_sel_builds_a_group_snapshot() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.path = String::from(r"C:\docs");
+        fs.entries = vec![e("a.txt", false, 10, 0, 0), e("b.txt", false, 20, 0, 0), e("sub", true, 0, 0, 0)];
+        fs_rebuild_view(&mut fs);
+
+        fs_props_open_sel(&mut fs);
+        assert!(fs.props.is_none(), "без выделения диалог не открывается");
+
+        fs.sel = Some(String::from("a.txt"));
+        fs_props_open_sel(&mut fs);
+        assert!(
+            matches!(fs.props, Some(FsProps::One { .. })),
+            "одиночное выделение — прежний диалог"
+        );
+
+        fs.extra = vec![String::from("sub"), String::from("b.txt")];
+        fs_props_open_sel(&mut fs);
+        match fs.props.as_ref().expect("набор открыт") {
+            FsProps::Group {
+                location,
+                entries,
+            } => {
+                assert_eq!(location, r"C:\docs");
+                assert_eq!(entries.len(), 3, "только видимые строки набора");
+            }
+            FsProps::One { .. } => panic!("множественное выделение — сводный диалог"),
+        }
+        assert!(fs.pending.is_none(), "сокет не открывается");
+    }
+
+    /// Строки сводного диалога: счёт объектов/папок/файлов, суммарный размер
+    /// **только файлов** (у папок его не считаем), расположение. Пустой
+    /// каталог или набор из одних папок — без строки размера, пустое
+    /// расположение («Этот компьютер») — без строки расположения.
+    #[test]
+    fn props_group_rows_count_files_and_folders() {
+        let entries = vec![
+            e("a.txt", false, 10, 0, 0),
+            e("sub", true, 0, 0, 0),
+            e("b.bin", false, 2048, 0, 0),
+        ];
+        let rows = fs_props_group_rows(&entries, r"C:\docs");
+        let get = |k: &str| {
+            rows.iter()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("<нет строки>")
+        };
+        assert_eq!(get("Объектов"), "3 объекта");
+        assert_eq!(get("Папок"), "1");
+        assert_eq!(get("Файлов"), "2");
+        assert_eq!(get("Суммарный размер"), "2.0 КБ (2058 байт)");
+        assert_eq!(get("Расположение"), r"C:\docs");
+
+        // Одни папки и пустое расположение — соответствующих строк нет.
+        let folders = vec![e("sub", true, 0, 0, 0), e("other", true, 0, 0, 0)];
+        let rows = fs_props_group_rows(&folders, "");
+        assert!(
+            !rows.iter().any(|(k, _)| k == "Суммарный размер"),
+            "размера папок мы не знаем — строка не появляется"
+        );
+        assert!(!rows.iter().any(|(k, _)| k == "Расположение"));
+        assert_eq!(
+            rows.iter().find(|(k, _)| k == "Объектов").unwrap().1,
+            "2 объекта"
+        );
     }
 
     /// Вставка кладёт копию **рядом с источником**: в текущий каталог уходит
