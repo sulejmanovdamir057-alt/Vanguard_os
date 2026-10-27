@@ -1,5 +1,7 @@
 use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use ureq::Agent;
@@ -30,6 +32,12 @@ pub enum AiEvent {
     ActionOutput(String),
     Finished,
     Error(String),
+    /// Пользователь остановил генерацию. Несёт **показываемый** текст (то,
+    /// что извлечено из частичной JSON-оболочки), а не сырой `accumulated`:
+    /// в чат он ляжет как обычный ответ, только с пометкой об остановке.
+    /// Пустая строка — не успело прийти ничего видимого; терминал
+    /// разблокируется этим событием, как и `Finished`/`Error`.
+    Cancelled(String),
 }
 
 // (Ваша структура DronePersonality остается без изменений, но обновляем промпт)
@@ -181,6 +189,7 @@ pub fn spawn_ai_request(
     history: Vec<(String, String)>,
     personality: DronePersonality,
     ui_tx: Sender<AiEvent>,
+    cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         let AiHttpRequest { url, model, key: api_key, body: json_body } =
@@ -233,28 +242,42 @@ pub fn spawn_ai_request(
                 }
 
                 // Разбор потока — отдельная функция: протокол Ollama проверяется сам по себе.
-                let accumulated = match stream_sse(&mut reader, &ui_tx) {
-                    Ok(text) => text,
+                match stream_sse(&mut reader, &ui_tx, &cancel) {
                     Err(msg) => {
                         let _ = ui_tx.send(AiEvent::Error(msg));
                         return;
                     }
-                };
-
-                if accumulated.is_empty() {
-                    let _ = ui_tx.send(AiEvent::Error("Бэкенд не вернул ни одного токена".to_string()));
-                    return;
-                }
-
-                // Финальная сборка: накопленный JSON уже цельный
-                match serde_json::from_str::<VanguardAction>(&accumulated) {
-                    Ok(action) => {
-                        let _ = ui_tx.send(AiEvent::ExecuteAction(action));
+                    // Стоп посередине: частичная оболочка превращается в
+                    // показываемый текст тем же экстрактором, что и превью
+                    // во время стрима, — в чате не может появиться сырой JSON.
+                    // Finished НЕ шлём: обе ветки ниже — конец события, а
+                    // `Cancelled` сам разблокирует терминал в UI.
+                    Ok(SseOutcome::Cancelled(partial)) => {
+                        let text = match serde_json::from_str::<VanguardAction>(&partial) {
+                            // Успела цельная команда — отдаём её текст как есть.
+                            Ok(VanguardAction::TextResponse { text }) => text,
+                            _ => extract_preview(&partial),
+                        };
+                        let _ = ui_tx.send(AiEvent::Cancelled(text));
+                        return;
                     }
-                    Err(_) => {
-                        // Модель не уложилась в протокол — выводим как обычный текст
-                        let fallback_action = VanguardAction::TextResponse { text: accumulated };
-                        let _ = ui_tx.send(AiEvent::ExecuteAction(fallback_action));
+                    Ok(SseOutcome::Done(accumulated)) => {
+                        if accumulated.is_empty() {
+                            let _ = ui_tx
+                                .send(AiEvent::Error("Бэкенд не вернул ни одного токена".to_string()));
+                            return;
+                        }
+                        // Финальная сборка: накопленный JSON уже цельный
+                        match serde_json::from_str::<VanguardAction>(&accumulated) {
+                            Ok(action) => {
+                                let _ = ui_tx.send(AiEvent::ExecuteAction(action));
+                            }
+                            Err(_) => {
+                                // Модель не уложилась в протокол — выводим как обычный текст
+                                let fallback_action = VanguardAction::TextResponse { text: accumulated };
+                                let _ = ui_tx.send(AiEvent::ExecuteAction(fallback_action));
+                            }
+                        }
                     }
                 }
             }
@@ -266,19 +289,41 @@ pub fn spawn_ai_request(
     });
 }
 
+/// Итог разбора SSE-потока.
+enum SseOutcome {
+    /// Поток дошёл до конца — собранная JSON-оболочка целиком.
+    Done(String),
+    /// Пользователь остановил генерацию: то, что модель успела написать до
+    /// отмены (может быть неполной JSON-оболочкой и даже пустой строкой).
+    Cancelled(String),
+}
+
 /// Разбор SSE-потока Ollama: шлёт `AiEvent::Delta` по мере генерации и возвращает
-/// собранный JSON-ответ целиком.
+/// итог [`SseOutcome`]: цельный JSON ответа либо остановленный пользователем кусок.
 ///
 /// Протокол проверен на реальной Ollama: строки `data: {json}` разделены пустой
 /// строкой и завершаются терминатором `data: [DONE]`. Битый чанк пропускается —
 /// один мусорный кусок не должен ронять весь ответ. Ошибка чтения возвращается
 /// строкой: слать `AiEvent::Error` и решать, падать ли дальше, — дело вызывающего.
-fn stream_sse<R: BufRead>(reader: &mut R, ui_tx: &Sender<AiEvent>) -> Result<String, String> {
+///
+/// `cancel` проверяется **в начале каждой итерации**, то есть на границе чанков:
+/// пока модель шлёт токены, стоп применяется почти мгновенно. Пока токенов нет
+/// (модель молчит или зависла), отмена дождётся следующего чанка или таймаута
+/// 120 с — прервать блокирующее чтение по флагу std не может, и врать про
+/// «мгновенную» остановку в таком случае нельзя.
+fn stream_sse<R: BufRead>(
+    reader: &mut R,
+    ui_tx: &Sender<AiEvent>,
+    cancel: &AtomicBool,
+) -> Result<SseOutcome, String> {
     let mut accumulated = String::new(); // весь content, как его собрала модель
     let mut shown = String::new();       // что уже ушло в чат
     let mut line = String::new();
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(SseOutcome::Cancelled(accumulated));
+        }
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break, // поток закрыт сервером
@@ -314,7 +359,7 @@ fn stream_sse<R: BufRead>(reader: &mut R, ui_tx: &Sender<AiEvent>) -> Result<Str
         }
     }
 
-    Ok(accumulated)
+    Ok(SseOutcome::Done(accumulated))
 }
 
 /// Вытаскивает из (возможно ещё неполного) JSON-объекта то, что модель уже успела
@@ -367,4 +412,103 @@ fn extract_preview(raw: &str) -> String {
     // Если срез оборван на подвешенном экранировании — вернём сырую строку,
     // и на следующем токене превью просто дообновится.
     serde_json::from_str::<String>(&format!("\"{}\"", slice)).unwrap_or_else(|_| slice.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::mpsc;
+
+    /// Читатель, который поднимает флаг отмены **после первой прочитанной
+    /// строки**: так отмена посередине гоняется юнит-тестом, без сокета и
+    /// без реального бэкенда.
+    struct StopAfterFirstLine {
+        inner: Cursor<Vec<u8>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Read for StopAfterFirstLine {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl BufRead for StopAfterFirstLine {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.inner.fill_buf()
+        }
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+        fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+            let n = BufRead::read_line(&mut self.inner, buf)?;
+            self.stop.store(true, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    /// Один SSE-чанк: кусок JSON-ответа модели внутри `choices[0].delta.content`.
+    fn data_line(content: &str) -> String {
+        let escaped = content.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{escaped}\"}}}}]}}\n\n")
+    }
+
+    /// Флаг поднят до первого read_line — поток возвращается с пустым куском
+    /// и **не** шлёт ни одного Delta: отмена до первого токена честно
+    /// означает «ничего не пришло».
+    #[test]
+    fn cancel_before_any_chunk_returns_empty() {
+        let input = data_line("{\"action_type\":\"TextResponse\",\"payload\":{\"text\":\"OK\"}}");
+        let (tx, rx) = mpsc::channel::<AiEvent>();
+        let stop = Arc::new(AtomicBool::new(true));
+
+        let out = stream_sse(&mut Cursor::new(input.into_bytes()), &tx, &stop).unwrap();
+        assert!(matches!(out, SseOutcome::Cancelled(ref s) if s.is_empty()));
+        assert!(rx.try_recv().is_err(), "Delta уходить не должен");
+    }
+
+    /// Флаг поднимается после первой строки — в куске остаётся то, что модель
+    /// успела написать, и Delta за этой строкой уже ушёл в канал.
+    #[test]
+    fn cancel_mid_stream_keeps_the_partial_text() {
+        let partial = "{\"action_type\":\"TextResponse\",\"payload\":{\"text\":\"При";
+        let input = format!("{}{}", data_line(partial), data_line("не успел"));
+        let (tx, rx) = mpsc::channel::<AiEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut reader = StopAfterFirstLine {
+            inner: Cursor::new(input.into_bytes()),
+            stop: Arc::clone(&stop),
+        };
+        let out = stream_sse(&mut reader, &tx, &stop).unwrap();
+        match out {
+            SseOutcome::Cancelled(acc) => {
+                assert_eq!(acc, partial, "вторая строка прочитана быть не должна")
+            }
+            SseOutcome::Done(_) => panic!("ожидалась отмена, а не Done"),
+        }
+        // Превью уже было показано — Cancelled его не отменяет, а замещает.
+        match rx.try_recv().unwrap() {
+            AiEvent::Delta(preview) => assert_eq!(preview, "При"),
+            _ => panic!("первое событие — Delta"),
+        }
+        assert!(rx.try_recv().is_err(), "после отмены событий больше нет");
+    }
+
+    /// Обычный путь не изменился: без отмены поток доходит до [DONE] и
+    /// возвращает цельный ответ ([`SseOutcome::Done`]).
+    #[test]
+    fn normal_stream_still_completes() {
+        let body = "{\"action_type\":\"TextResponse\",\"payload\":{\"text\":\"OK\"}}";
+        let input = format!("{}data: [DONE]\n\n", data_line(body));
+        let (tx, _rx) = mpsc::channel::<AiEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let out = stream_sse(&mut Cursor::new(input.into_bytes()), &tx, &stop).unwrap();
+        match out {
+            SseOutcome::Done(acc) => assert_eq!(acc, body),
+            SseOutcome::Cancelled(_) => panic!("без флага отмены быть не должно"),
+        }
+    }
 }

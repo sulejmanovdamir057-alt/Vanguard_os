@@ -233,11 +233,26 @@ The wiring spans several places and is easy to half-break:
   `Error` truncate to it before pushing the final output. The `V: ` is **duplicated on purpose** —
   it mirrors `src/core/shell.rs:229`'s `format!("V: {}\n", text)`, otherwise the line jumps 3 chars right
   at completion. Removing the marker makes the chat show the preview *and* the answer stacked.
-- `is_ai_streaming` is cleared only by `AiEvent::Finished` or `AiEvent::Error`. If it never
+- `is_ai_streaming` is cleared only by `AiEvent::Finished`, `AiEvent::Error` or `AiEvent::Cancelled`. If it never
   clears, every later prompt is rejected with "Предыдущий нейро-поток еще активен" until restart.
   `spawn_ai_request` therefore builds an `Agent` with `timeout_global(120s)` — ureq's default
   timeouts are **all `None`**, so dropping that line reintroduces the permanent lockout. Do not
   inflate this value casually: while it runs, `is_ai_streaming` holds the terminal shut.
+- **Cancellation** (⏹ button in the terminal/AI panel, Esc during a stream): `request_ai_stop`
+  raises the `Arc<AtomicBool>` passed into `spawn_ai_request`; `stream_sse` checks it **at the top
+  of every loop iteration** — i.e. at a chunk boundary, so it is near-instant while tokens flow and
+  otherwise waits for the next chunk or the 120 s timeout (a blocking read cannot be interrupted by
+  a std flag; claiming "instant" would be a lie). On the flag it returns `SseOutcome::Cancelled(partial)`,
+  and the worker turns that into `AiEvent::Cancelled(text)` carrying **display text** (parsed
+  `TextResponse` or `extract_preview`) — raw JSON must never reach the chat — and `return`s
+  *before* `Finished`. The **UI unlocks only when `Cancelled` arrives**, not at button press:
+  unlocking early would let a new stream start while the old worker still pushes events into the
+  same channel. Non-empty text is pushed as `format!("V: {}\n", text)` into both chat and history;
+  an empty one pops the trailing user message like `Error` (no answer ever arrived). The flag is
+  re-armed to `false` in `send_ai_query_text` *and* by every terminal event, so a stop that lost
+  the race cannot kill the next stream. Esc is consumed in `update()` **before windows draw**, but
+  only while `is_ai_streaming` — an unconditional consume would steal Esc from the AI panel, the
+  file explorer and the desktop menu.
 - `DronePersonality` is **hardcoded inline** in `send_ai_query` (loyalty/irritability/energy as
   constants). There is no personality field on the app; telemetry is not fed into it. The large
   commented-out block just above those constants references a nonexistent `self.personality` and

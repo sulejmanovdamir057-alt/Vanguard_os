@@ -520,11 +520,18 @@ pub struct VanguardOSApp {
     settings_status: String,
     /// События фонового потока ИИ; дренажится каждый кадр в `check_ai_stream`.
     ai_channel_rx: Receiver<AiEvent>,
-    /// Пока `true`, новый запрос не принимается (сбрасывается по Finished/Error).
+    /// Пока `true`, новый запрос не принимается (сбрасывается по Finished/Error/Cancelled).
     is_ai_streaming: bool,
     // Длина ai_text_area на момент начала стриминга: показанный превью-участок по
     // готовности ответа заменяется финальным результатом, а не дублируется.
     ai_stream_marker: Option<usize>,
+    /// ⏹ Флаг остановки текущего генерирования: пишется кнопкой «Стоп» и Esc,
+    /// читается потоком `ai_core` на границе чанков (`stream_sse`). Разблокирует
+    /// терминал только событие `AiEvent::Cancelled` — см. `request_ai_stop`.
+    ai_cancel: Arc<AtomicBool>,
+    /// Стоп запрошен, но `Cancelled` ещё не пришёл: пока `true`, повторный
+    /// Esc/кнопка молчит (иначе один стоп долетал бы до следующего стрима).
+    ai_stop_pending: bool,
     pub ai_event_tx: Sender<AiEvent>,
 }
 
@@ -709,6 +716,8 @@ impl VanguardOSApp {
             ai_channel_rx: ai_event_rx,
             is_ai_streaming: false,
             ai_stream_marker: None,
+            ai_cancel: Arc::new(AtomicBool::new(false)),
+            ai_stop_pending: false,
             ai_event_tx,
         };
         // Логи фоновых задач (/run) показываем в GUI-чате, а не в консоли
@@ -1174,6 +1183,9 @@ impl VanguardOSApp {
     /// оконный хром виндовс-стиля стало обычным окном.
     fn draw_terminal_window(&mut self, ctx: &egui::Context) {
         let mut submit = false;
+        // Стоп откладывается до конца замыкания: request_ai_stop требует всего
+        // &mut self, а окно уже заняло self.windows.terminal (тот же приём, что у submit).
+        let mut stop = false;
         self.windows.terminal.show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .id_source("ai_chat_scroll")
@@ -1190,10 +1202,13 @@ impl VanguardOSApp {
             draw_chat_links(ui, &self.ai_text_area, &mut self.open_err);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                // Стрим: вместо EXEC — «⏹ Стоп», поле ввода уже на 64 px, чтобы
+                // кнопки не уехали за край окна (`available` уже учёл скроллбар).
+                let slack = if self.is_ai_streaming { 134.0 } else { 70.0 };
                 let input_field = ui.add(
                     egui::TextEdit::singleline(&mut self.user_input)
                         .id(egui::Id::new(INPUT_FIELD_ID))
-                        .desired_width(ui.available_width() - 70.0)
+                        .desired_width(ui.available_width() - slack)
                         .hint_text("/help, /apps или запрос к ИИ..."),
                 );
                 // Просьба от иконки/Enter на столе: поле уже нарисовано — фокусуем.
@@ -1221,13 +1236,30 @@ impl VanguardOSApp {
                     }
                 }
 
-                if (input_field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || ui.button("EXEC").clicked()
-                {
+                // ⏹ Во время генерации EXEC заменяется на «Стоп»: пока стоп не
+                // взят, кнопка гаснет — один запрос остановки, не больше.
+                if self.is_ai_streaming {
+                    let (label, armed) = if self.ai_stop_pending {
+                        ("⏹ …", false)
+                    } else {
+                        ("⏹ Стоп", true)
+                    };
+                    if ui.add_enabled(armed, egui::Button::new(label)).clicked() {
+                        stop = true;
+                    }
+                } else if ui.button("EXEC").clicked() {
+                    submit = true;
+                }
+                // Enter по-прежнему принимается и во время стрима: запрос
+                // отклоняется сообщением в чате, а не молчит (как раньше).
+                if input_field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submit = true;
                 }
             });
         });
+        if stop {
+            self.request_ai_stop();
+        }
         if submit {
             self.push_history(&self.user_input.clone());
             // send_ai_query сам чистит поле, эхо-строку пишет в чат и решает,
@@ -1316,6 +1348,9 @@ impl VanguardOSApp {
         // структуру целиком и столкнулось бы с этими полями.
         let ctx_label = self.ai_context_label();
         let mut submit = false;
+        // Как у терминала: request_ai_stop берёт весь &mut self, а панель ещё
+        // держит свои поля в замыкании — стоп исполняем после отрисовки.
+        let mut stop = false;
 
         egui::Area::new(egui::Id::new("ai_panel"))
             .fixed_pos(egui::pos2(self.win_w - panel_w, 0.0))
@@ -1410,13 +1445,27 @@ impl VanguardOSApp {
                             if field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 submit = true;
                             }
-                            if ui.button("❯").clicked() {
+                            // ⏹ Пока идёт генерация, «❯» превращается в «Стоп» —
+                            // как кнопка EXEC у терминала (тот же путь остановки).
+                            if self.is_ai_streaming {
+                                let (label, armed) = if self.ai_stop_pending {
+                                    ("⏹ …", false)
+                                } else {
+                                    ("⏹", true)
+                                };
+                                if ui.add_enabled(armed, egui::Button::new(label)).clicked() {
+                                    stop = true;
+                                }
+                            } else if ui.button("❯").clicked() {
                                 submit = true;
                             }
                         });
                     });
             });
 
+        if stop {
+            self.request_ai_stop();
+        }
         if submit {
             let raw = self.ai_panel_input.trim().to_string();
             self.ai_panel_input.clear();
@@ -2882,12 +2931,18 @@ impl VanguardOSApp {
                 // Диалог: запоминаем вопрос ДО отправки, чтобы модель увидела его вместе
                 // с предыдущими репликами. Ответ добавляется в check_ai_stream по Finished.
                 self.shell.ai_core.push_user(&query);
+                // Флаг стопа обнуляется **здесь**, а не по Finished: прошлый
+                // стрим мог завершиться и без Cancelled (стоп не успел дойти до
+                // границы чанка), и старый флаг убил бы новый поток посреди первого же чанка.
+                self.ai_cancel.store(false, Ordering::Relaxed);
+                self.ai_stop_pending = false;
                 // События уходят в канал, чат читает их в check_ai_stream.
                 vanguard_os_lib::ai_core::spawn_ai_request(
                     query,
                     self.shell.ai_core.messages.clone(),
                     current_personality,
                     self.ai_event_tx.clone(),
+                    Arc::clone(&self.ai_cancel),
                 );
             }
             // Остальное (вывод команды или выход) — та же логика, что у run_shell_command.
@@ -2928,6 +2983,21 @@ impl VanguardOSApp {
             let _ = tx.send(AiEvent::ActionOutput(reply.text));
             bg.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+
+    /// ⏹ Остановка текущей генерации (кнопка «Стоп» и Esc). Флаг лишь **просит**
+    /// поток выйти на границе чанка — терминал разблокируется только по
+    /// `AiEvent::Cancelled`, иначе новый запрос мог бы стартовать, пока старый
+    /// поток ещё дописывает, и его события перетёрли бы новый превью.
+    fn request_ai_stop(&mut self) {
+        if !self.is_ai_streaming || self.ai_stop_pending {
+            return;
+        }
+        self.ai_stop_pending = true;
+        self.ai_cancel.store(true, Ordering::Relaxed);
+        // В чат не пишем: каждый Delta перетирает участок от маркера, строка
+        // исчезла бы вместе со следующим чанком. Статус — тостом (живёт сам).
+        self.toast("ИИ: останавливаю генерацию…");
     }
 
     pub fn check_ai_stream(&mut self) {
@@ -2996,11 +3066,44 @@ impl VanguardOSApp {
                     self.toast(format!("Ядро: {}", short));
                 }
 
+                // Генерация остановлена пользователем. То, что модель успела
+                // написать, показываем как обычный ответ (тот же префикс "V: ",
+                // что у execute_ai_action), пустой кусок означает «не успело
+                // прийти ничего» — вопрос из истории убираем, как при ошибке.
+                AiEvent::Cancelled(text) => {
+                    if let Some(marker) = self.ai_stream_marker.take() {
+                        self.ai_text_area.truncate(marker);
+                    }
+                    self.is_ai_streaming = false;
+                    self.ai_stop_pending = false;
+                    self.ai_cancel.store(false, Ordering::Relaxed);
+                    if text.is_empty() {
+                        if self.shell.ai_core.messages.last().is_some_and(|(role, _)| role == "user") {
+                            self.shell.ai_core.messages.pop();
+                        }
+                        self.ai_text_area
+                            .push_str("\n>> [CORE] Генерация остановлена — ответа не получено.\n");
+                    } else {
+                        // Частичный ответ — в историю тоже: без него модель в
+                        // следующий раз увидит вопрос с оборванным ответом.
+                        let out = format!("V: {}\n", text);
+                        self.shell.ai_core.push_assistant(&out);
+                        self.ai_text_area.push_str(&out);
+                        self.ai_text_area
+                            .push_str(">> [CORE] Генерация остановлена пользователем.\n");
+                    }
+                    break;
+                }
+
                 // Генерация завершена: маркер снимается, терминал разблокируется,
                 // а если в чате остался python-код — он сохраняется на диск.
                 AiEvent::Finished => {
                     self.ai_stream_marker = None;
                     self.is_ai_streaming = false;
+                    // Стоп мог не успеть (или прийти вместе с концом потока) —
+                    // иначе он применится к следующему запросу.
+                    self.ai_stop_pending = false;
+                    self.ai_cancel.store(false, Ordering::Relaxed);
                     if let Some(filename) = self.shell.ai_core.save_code_if_exists(&self.ai_text_area) {
                         self.ai_text_area.push_str(&format!("\n\n[SYSTEM] CODE AUTO-COMPILED: {}", filename));
                     }
@@ -3028,6 +3131,8 @@ impl VanguardOSApp {
                     }
                     self.ai_text_area.push_str(&format!("\n\n[CRITICAL AI ERROR]: {}", err_msg));
                     self.is_ai_streaming = false;
+                    self.ai_stop_pending = false;
+                    self.ai_cancel.store(false, Ordering::Relaxed);
                     // Ошибка всплывает всегда — в другом окне ленту не видно.
                     let short: String = err_msg.chars().take(70).collect();
                     self.toast(format!("Ошибка ИИ: {}", short));
@@ -3066,6 +3171,16 @@ impl eframe::App for VanguardOSApp {
         self.handle_boot_input(ctx);
         self.step_boot_logic();
         self.check_ai_stream();
+        // ⏹ Esc во время генерации = стоп (`request_ai_stop`). Считаем **до**
+        // отрисовки окон: панель ИИ и «Файлы» тоже ловят Esc, но при живом
+        // стриме приоритет у остановки — второй Esc уже закроет их как обычно.
+        // Гейт на `is_ai_streaming` обязателен: без него потреблённый Esc
+        // пропал бы и у панели, и у контекстного меню стола в обычном режиме.
+        if self.is_ai_streaming
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.request_ai_stop();
+        }
         // Ответы IPC проводника — тот же принцип, что у ИИ-стрима: дренируем
         // каждый кадр без условий, иначе результат зависнет в канале до
         // следующего открытия окна «Файлы», а bg_tasks не упадёт.
