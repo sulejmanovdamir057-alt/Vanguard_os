@@ -1124,6 +1124,8 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     let mut hist_fwd = false;
     let mut addr_focus = false;
     let mut select_all = false;
+    let mut shift_up = false;
+    let mut shift_down = false;
     ctx.input_mut(|i| {
         refresh = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
         rename = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
@@ -1131,6 +1133,11 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
         esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
         down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+        // Shift+стрелка — расширение набора (модификатор обязан быть ровно
+        // SHIFT: `consume_key` сравнивает модификаторы точно, и голая стрелка
+        // выше не перехватит эту комбинацию).
+        shift_up = i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp);
+        shift_down = i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown);
         home = i.consume_key(egui::Modifiers::NONE, egui::Key::Home);
         end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
         // Backspace — «на уровень выше», как в «Проводнике» и браузерах.
@@ -1184,6 +1191,10 @@ fn fs_keys(ctx: &egui::Context, fs: &mut FsExplorer, win_rect: egui::Rect) {
     }
     if up || down {
         fs_sel_move(fs, if up { -1 } else { 1 });
+    }
+    if shift_up || shift_down {
+        // Shift+↑/↓ тянет диапазон от якоря вместо схлопывания набора.
+        fs_sel_extend(fs, if shift_up { -1 } else { 1 });
     }
     if home || end {
         fs_sel_edge(fs, end);
@@ -1308,6 +1319,44 @@ fn fs_sel_move(fs: &mut FsExplorer, dir: i32) {
         Some(i) => (i as i32 + dir).clamp(0, last as i32) as usize,
     };
     fs_sel_at(fs, next);
+}
+
+/// Shift+стрелка — **расширение** набора, как в «Проводнике»: целевая строка
+/// не схлопывает выделение, а тянется диапазоном от якоря
+/// ([`fs_select`], ветка `shift`). Шаг считается от текущей основной строки,
+/// а не от якоря — иначе повторные Shift+↓ двигались бы по кругу между
+/// якорём и хвостом. Выделения нет — стрелка просто встаёт на крайний элемент.
+fn fs_sel_extend(fs: &mut FsExplorer, dir: i32) {
+    if fs.view.is_empty() {
+        return;
+    }
+    let last = fs.view.len() - 1;
+    let names: Vec<&str> = fs.view.iter().map(|e| e.name.as_str()).collect();
+    let cur = fs
+        .sel
+        .as_ref()
+        .and_then(|s| names.iter().position(|n| *n == s.as_str()));
+    let idx = match cur {
+        None => if dir < 0 { last } else { 0 },
+        Some(i) => (i as i32 + dir).clamp(0, last as i32) as usize,
+    };
+    let before = fs_sel_names(fs);
+    let (sel, extra, anchor) = fs_select(
+        &names,
+        fs.sel.clone(),
+        fs.extra.clone(),
+        fs.anchor.clone(),
+        idx,
+        false,
+        true,
+    );
+    fs.sel = sel;
+    fs.extra = extra;
+    fs.anchor = anchor;
+    if fs_sel_names(fs) != before {
+        fs.confirm = None;
+    }
+    fs.scroll_to_sel = true;
 }
 
 /// Home/End — на крайние строки показанного вида. Как и [`fs_sel_move`]:
@@ -3098,6 +3147,70 @@ mod tests {
 
         fs.extra.push(String::from("d.txt")); // невидимая — в набор не попадает
         assert_eq!(fs_sel_info(&fs).as_deref(), Some("3 объекта · 42 Б"));
+    }
+
+    /// Shift+↑/↓ тянет диапазон ([`fs_sel_extend`]), обычная стрелка схлопывает
+    /// (`fs_sel_move` → `fs_sel_at`). Шаг идёт от основной строки, поэтому
+    /// повторный Shift+↓ растит набор вниз, а не прыгает между якорем и хвостом.
+    #[test]
+    fn shift_arrow_extends_instead_of_collapsing() {
+        let mut fs = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        fs.entries = vec![
+            e("a", false, 1, 0, 0),
+            e("b", false, 2, 0, 0),
+            e("c", false, 3, 0, 0),
+            e("d", false, 4, 0, 0),
+        ];
+        fs_rebuild_view(&mut fs);
+        fs.sel = Some(String::from("b"));
+        fs.anchor = Some(String::from("b"));
+
+        fs_sel_extend(&mut fs, 1); // Shift+↓ → c
+        assert_eq!(fs.sel.as_deref(), Some("c"));
+        assert_eq!(fs.extra, vec!["b".to_string()], "якорь остался в наборе");
+        assert_eq!(fs.anchor.as_deref(), Some("b"));
+
+        fs_sel_extend(&mut fs, 1); // Shift+↓ → d, шаг от c, не от якоря
+        assert_eq!(fs.sel.as_deref(), Some("d"));
+        assert_eq!(
+            fs.extra,
+            vec!["b".to_string(), "c".to_string()],
+            "набор растёт вниз шагами от основной строки"
+        );
+
+        fs_sel_extend(&mut fs, -1); // Shift+↑ → c, диапазон b..c
+        assert_eq!(fs.sel.as_deref(), Some("c"));
+        assert_eq!(fs.extra, vec!["b".to_string()]);
+        assert_eq!(fs.anchor.as_deref(), Some("b"), "Shift якорь не двигает");
+
+        fs_sel_extend(&mut fs, -1); // Shift+↑ → b, назад на якорь: диапазон схлопывается
+        assert_eq!(fs.sel.as_deref(), Some("b"));
+        assert!(fs.extra.is_empty());
+        assert_eq!(fs.anchor.as_deref(), Some("b"));
+
+        // Шаг сверх якоря вниз: снова растёт, а не застревает.
+        fs_sel_extend(&mut fs, 2); // b → d, диапазон b..d
+        assert_eq!(fs.sel.as_deref(), Some("d"));
+        assert_eq!(fs.extra, vec!["b".to_string(), "c".to_string()]);
+
+        // Обычная стрелка после расширения — схлопывает, как в Windows
+        // (вниз от нижнего края никуда не едем — clamp).
+        fs_sel_move(&mut fs, 1);
+        assert_eq!(fs.sel.as_deref(), Some("d"));
+        assert!(fs.extra.is_empty());
+        assert_eq!(fs.anchor.as_deref(), Some("d"));
+        fs_sel_move(&mut fs, -1); // и двигается дальше уже по одной строке
+        assert_eq!(fs.sel.as_deref(), Some("c"));
+        assert_eq!(fs.anchor.as_deref(), Some("c"));
+
+        // Выделения нет — расширение встаёт на край, как и обычная стрелка
+        // (`fs_sel_move`: ↓ без выделения = первая строка), и назначает якорь.
+        let mut empty = FsExplorer::new(Arc::new(AtomicUsize::new(0)));
+        empty.entries = vec![e("x", false, 1, 0, 0), e("y", false, 2, 0, 0)];
+        fs_rebuild_view(&mut empty);
+        fs_sel_extend(&mut empty, 1);
+        assert_eq!(empty.sel.as_deref(), Some("x"));
+        assert_eq!(empty.anchor.as_deref(), Some("x"));
     }
 
     /// Home/End прыгают на крайние строки **показанного** вида и просят
