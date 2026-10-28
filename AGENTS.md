@@ -267,6 +267,13 @@ The wiring spans several places and is easy to half-break:
     a thread that sends `Request::CompileRust` to the core, and the reply comes back later as
     `AiEvent::ActionOutput` (see the IPC section below). `execute_ai_action`'s own `rust` arm is
     now only a fallback for when the core is unreachable — keep the two in sync.
+  - **Python auto-runs since 2026-10-28** (user: «полностью пишет за меня»). The `python` arm no
+    longer prints "запусти `/run <id>` вручную": it writes `vanguard_gen_<id>.py` **and** spawns a
+    background thread that runs it via `VanguardExecutor::execute_script`, streaming stdout/stderr
+    back as `AiEvent::Token` and holding `bg_tasks` so the frame repaints until the log lands —
+    the exact `/run` contour. The reply string ("создан и запущен … вывод ниже") returns immediately.
+    The script still lands in the registry, so `/run <id>` / `/apps` still see it. Rust stays
+    compile-only (rustc), bash stays write-only — auto-run is python-only on purpose.
 
 ## Module map
 
@@ -1171,7 +1178,7 @@ URL or key anywhere:
 | `VANGUARD_AI_MODEL` | `qwen3.5:9b` | any Ollama tag; the default is a **hybrid** model, see below |
 | `VANGUARD_AI_KEY` | `ollama` | sent as `Bearer`; Ollama ignores it |
 | `VANGUARD_AI_KEEP_ALIVE` | `30m` | passed as `keep_alive`; `-1` = never unload. **Numeric values must be sent as a JSON number**: Ollama 0.40 rejects the *string* `"-1"` with 400 `time: missing unit in duration`, so `ai_core.rs` parses the env value as `i64` first and only falls back to a duration string (`30m`) when that fails |
-| `VANGUARD_AI_REASONING_EFFORT` | `none` | copied into the request body as `reasoning_effort`. **`none` = thinking off** (0.99 s mean); unset = field omitted, thinking runs free (27 s mean). Other values are not a middle ground — see the benchmark table below. |
+| `VANGUARD_AI_REASONING_EFFORT` | *(empty)* | copied into the request body as `reasoning_effort`, but **only when non-empty**. **Empty/unset = field omitted, thinking runs full** (the current default — user chose «максимально умно» 2026-10-28); `none` = thinking off (~1 s, but no reasoning). `build_request` also always sends `num_predict: 2048`, which is what keeps full thinking from returning a truncated/blank answer — see the benchmark table below. |
 
 The old `https://deepseek.com` + `sk-vanguard-key` placeholder is gone — that URL is the site's
 front page, so its WAF answered 403 before any API logic ran. The startup log now prints
@@ -1227,34 +1234,44 @@ Two traps here:
   Always benchmark on the endpoint the app uses.
 - `reasoning_effort` values other than `"none"` are **rejected with HTTP 400**
   `"qwen2.5-coder:7b" does not support thinking` on models that cannot think. `"none"` is
-  accepted by every model tested (7b, qwen3.5:9b, deepseek-r1:1.5b all return 200), which is
-  why the app sends the field only when `VANGUARD_AI_REASONING_EFFORT` is set and why `"none"`
-  is the safe value to put in the environment.
+  accepted by every model tested (7b, qwen3.5:9b, deepseek-r1:1.5b all return 200). The app
+  sends the field only when `VANGUARD_AI_REASONING_EFFORT` is **non-empty**: the Settings window
+  writes the var even when its box is blank, and the old `if let Ok(...)` guard then sent
+  `"reasoning_effort": ""`, which Ollama treats inconsistently. Empty now means "omit the field"
+  = full thinking, so the guard is `if let Ok(re) && !re.trim().is_empty()`.
 
-**Current configuration: thinking is OFF.** `VANGUARD_AI_REASONING_EFFORT=none` is set in the
-User scope (re-set 2026-10-10 after it had been deleted). Measured on the real production system
-prompt — the long one `generate_system_prompt` actually builds, not a shortened stand-in, because
-prompt length turns out to dominate the cost:
+**Current configuration: thinking is ON (full), with `num_predict=2048`.** Since 2026-10-28 the user
+explicitly chose «максимально умно, ждать можно», so `VANGUARD_AI_REASONING_EFFORT` is set to the
+**empty string** in the User scope (and in `vanguard_settings.json`) — the field is then omitted from
+the body and the model thinks on its full budget. `build_request` also sends **`num_predict: 2048`**
+(see below — this is the piece that keeps full thinking from returning a blank answer). Measured on
+the real production system prompt, live against Ollama on 2026-10-29, `qwen3.5:9b`:
 
-| `reasoning_effort` | wall (trivial / medium / "write a file") | mean |
-|---|---|---|
-| *(omitted — full)* | 14.4 / 27.6 / 38.9 s | **27.0 s** |
-| `low` | 2.6 / 14.2 / 30.3 s | 15.7 s |
-| `medium` | 9.3 / 13.6 / 8.6 s | 10.5 s |
-| `none` | 0.71 / 0.93 / 1.32 s | **0.99 s** |
+| config | wall | comp tokens | finish | content chars | reasoning chars |
+|---|---|---|---|---|---|
+| `none` (thinking off) | 3.25 s | 268 | stop | 1106 | 0 |
+| `medium` | 3.42 s | 322 | stop | 703 | 454 |
+| **full (empty) + `num_predict=2048`** | **18.1 s** | 1842 | **stop** | **10127** | 816 |
+| full (empty), no cap | 39.0 s | 4000 | **length** | **1337** (truncated) | 12217 |
+| full + `num_predict=512` | 37.4 s | 3839 | stop | 11701 | 10650 |
 
-So full thinking is **27× slower** than `none` on the prompt the app really sends — worse than the
-old stand suggested, because the Russian persona prompt plus five JSON examples is long enough to
-prime a large reasoning budget. `low` and `medium` are not a middle ground: both still cost
-10–16 s and vary 12× between prompts (2.6 s vs 30.3 s for `low`), so they give neither
-predictability nor speed. Protocol holds **3/3 in every row**, including `none`.
+**The `num_predict` cap is not a dead end — it is what makes full thinking safe, but only at a
+*large* value.** The old note here claimed caps truncate before `content` and recommended sending
+none; that conclusion came from *small* caps (64/128/512 on a verbose task) where reasoning ate the
+whole budget. Measured today on a deliberately wordy prompt: **no cap** → the model burned 4000 tokens
+(12217 chars of reasoning) and returned a truncated **1337** chars with `finish_reason:"length"` —
+essentially a blank chat. **`num_predict=2048`** → `finish=stop` and a full **10127** chars of content
+in half the wall time, because the cap forces the model to stop deliberating and write. So the rule
+is: **full thinking + a generous cap (2048) = smart and complete; full thinking + no cap = truncated
+garbage on verbose tasks.** `num_predict` is accepted on both `/api/chat` and `/v1/chat/completions`
+(the app's endpoint), verified live.
 
-**Do not try to cap thinking with `max_tokens` / `num_predict`.** It was the obvious next idea and
-it is a dead end: the cap applies to completion tokens *including* reasoning, so a small cap
-truncates the answer before the model ever emits `content`. Measured on `qwen3.5:9b`: at 64, 128
-and 256 the returned `content` was **empty** in 8 of 9 runs, and only at 512+ did answers start
-surviving — by which point the wall time (3.2 s) is worse than `reasoning_effort=none` (0.51 s) for
-the same result. The app sends no cap; keep it that way.
+Without a cap, full thinking overruns on verbose tasks (row 4): the hybrid model spends its whole
+budget in `reasoning` and returns a thin/truncated `content`. The cap is what makes full thinking
+safe. On short prompts (a one-line script) full thinking costs only ~0.6 s more than `none` and gives
+real reasoning; on long ones it costs ~15 s — the user accepted that trade for «максимально умно».
+Protocol holds in every row. `low`/`medium` remain a poor middle ground (vary 12× between prompts,
+no speed guarantee).
 
 Thinking is safe for the app's SSE path: a streamed response carries `delta.reasoning`,
 `delta.content` and `delta.role` as **separate** fields and reasoning never leaks into

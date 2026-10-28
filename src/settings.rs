@@ -58,8 +58,10 @@ impl AppSettings {
             s.model = std::env::var("VANGUARD_AI_MODEL").unwrap_or_else(|_| String::from("qwen3.5:9b"));
         }
         if s.reasoning_effort.is_empty() {
+            // Дефолт — пустая строка = полный thinking (27 с, «максимально умно»).
+            // "none" выключает его (~1 с). См. замер-таблицу в ai_core.rs.
             s.reasoning_effort =
-                std::env::var("VANGUARD_AI_REASONING_EFFORT").unwrap_or_else(|_| String::from("none"));
+                std::env::var("VANGUARD_AI_REASONING_EFFORT").unwrap_or_default();
         }
         if s.keep_alive.is_empty() {
             s.keep_alive = std::env::var("VANGUARD_AI_KEEP_ALIVE").unwrap_or_else(|_| String::from("30m"));

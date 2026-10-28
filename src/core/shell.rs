@@ -539,7 +539,31 @@ impl VanguardShell {
                         if let Err(e) = fs::write(&filename, &code) {
                             return format!(">> [ИИ] {}\n>> ОШИБКА ЗАПИСИ {}: {}\n", description, filename, e);
                         }
-                        format!(">> [ИИ] {}\n>> Создан Python-скрипт ID: {}. Запуск через /run {}\n", description, gen_id, gen_id)
+                        // АВТО-ЗАПУСК: python сразу гоняется фоном, как `/run <id>`, —
+                        // юзеру не надо вводить команду вручную. Канал/счётчик берём у
+                        // ядра (`self.log_tx`/`self.bg_tasks`), тот же контур, что у /run:
+                        // bg_tasks держит кадр живым (egui repaint-on-demand), иначе лог
+                        // не дорисуется до следующего движения мыши.
+                        let run_id = gen_id.to_string();
+                        let run_tx = self.log_tx.clone();
+                        let run_bg = Arc::clone(&self.bg_tasks);
+                        run_bg.fetch_add(1, Ordering::SeqCst);
+                        thread::spawn(move || {
+                            let log = VanguardExecutor::execute_script(&run_id);
+                            match run_tx {
+                                // Пустой хвост "\n\n" не шлём — иначе в чате лишняя пустая строка.
+                                Some(tx) if !log.trim().is_empty() => {
+                                    let _ = tx.send(AiEvent::Token(format!("\n{}\n", log)));
+                                }
+                                None => println!("{}", log),
+                                _ => {}
+                            }
+                            run_bg.fetch_sub(1, Ordering::SeqCst);
+                        });
+                        format!(
+                            ">> [ИИ] {}\n>> Создан и запущен Python-скрипт ID: {}. Вывод ниже...\n",
+                            description, gen_id
+                        )
                     }
                     "rust" => {
                         let source_file = format!("vanguard_tmp_{}.rs", gen_id);
