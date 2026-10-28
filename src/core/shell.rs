@@ -476,7 +476,39 @@ impl VanguardShell {
                 sys.refresh_memory();
                 ShellAction::DisplayOutput(format!(">> CPU THREADS: {}\n>> RAM CAPACITY: {:.2} GB Total\n", sys.cpus().len(), sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0))
             }
-            "/help" => ShellAction::DisplayOutput(String::from(">> COMMANDS: /help, /apps, /run <id>, /hardware, /wipe, /reset, /exit\n")),
+            // Локальная нейросеть (офлайн-фолбэк ИИ). `/nn` — статус, `/nn train` —
+            // переобучение на своём журнале диалогов. Обучение тяжёлое (секунды),
+            // поэтому идёт фоном через log_tx/bg_tasks, а не синхронно на UI-потоке.
+            "/nn" => {
+                let want_train = parts.get(1).map(|s| s.eq_ignore_ascii_case("train")).unwrap_or(false);
+                if want_train {
+                    // Синхронный запуск переобучения: шелл-команды и так идут вне
+                    // рендер-цикла (оболочка диспатчит их из update()), а `/nn train`
+                    // — редкая ручная операция, где пауза ожидаема. Прогресс шлём
+                    // построчно через log_tx, как `/run`.
+                    let tx = self.log_tx.clone();
+                    let bg = self.bg_tasks.clone();
+                    bg.fetch_add(1, Ordering::SeqCst);
+                    let report_tx = tx.clone();
+                    let result = crate::core::nn::retrain(|epoch, loss| {
+                        if let Some(t) = &report_tx {
+                            let _ = t.send(AiEvent::Token(format!(">> NN: эпоха {} — энтропия {:.3}\n", epoch, loss)));
+                        }
+                    });
+                    bg.fetch_sub(1, Ordering::SeqCst);
+                    let msg = match result {
+                        Ok(m) => format!(
+                            ">> NN: обучено. параметров={}, словарь={}, корпус={} симв., энтропия {:.3}\n",
+                            m.param_count(), m.vocab_size(), m.trained_chars(), m.final_loss()
+                        ),
+                        Err(e) => format!(">> NN: обучение не удалось — {}\n", e),
+                    };
+                    ShellAction::DisplayOutput(msg)
+                } else {
+                    ShellAction::DisplayOutput(crate::core::nn::status())
+                }
+            }
+            "/help" => ShellAction::DisplayOutput(String::from(">> COMMANDS: /help, /apps, /run <id>, /hardware, /nn [train], /wipe, /reset, /exit\n")),
             _ => {
                 if cmd_lower.starts_with('/') {
                     ShellAction::DisplayOutput(format!(">> vsh: command not found: {}\n", cmd_lower))

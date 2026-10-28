@@ -104,8 +104,9 @@ only the *file layout* changed, and `vanguard_core.exe` still exists for `vg cor
     `Write-Output` inside a function lands in the success stream and is swallowed by
     `$ok = Invoke-Cargo ...` — progress lines must be `Write-Host`.
 - `cargo check` — the only fast verification. There is no lint/fmt/typecheck config, no CI, no
-  codegen. `cargo test --lib` runs the **first tests in the project** — the formula engine's
-  16 unit tests (`src/core/formula.rs`, plus 1 ignored slow one); nothing else has tests yet.
+  codegen. `cargo test --lib` runs the **lib's unit tests** — the formula engine's 16 tests
+  (`src/core/formula.rs`), the file explorer's, the local NN's 9 tests (`src/core/nn.rs`) and the
+  rest, **45 passed / 1 ignored** total; the ignored one is the slow network probe.
   - **On Windows, `cargo check 2>&1` from PowerShell exits with code 1 even on success**: `2>&1`
     merges cargo's (empty) stderr into the PowerShell error stream, and PS 5.1's
     `NativeCommandError` then sets `$LASTEXITCODE = 1`. The tell is the line
@@ -154,7 +155,7 @@ time is the **number of round trips**, so the rules below are about calls, not s
 | no prose between steps of one task | intermediate reports are tokens, and tokens are the thing that is actually slow |
 
 `cargo check --all-targets` is the only verification of the GUI/wire (`cargo test --lib` covers
-the formula engine only), so the
+the lib's pure-logic modules — formula engine, file explorer and the local NN), so the
 fastest correct loop is: edit → `vg check` → `vg publish`.
 
 ### Installed tooling — gh 2.102.0, jq 1.8.2, hyperfine 2.0.0 (2026-10-20)
@@ -532,10 +533,13 @@ Generated artifacts, all relative to the *core's* CWD: `vanguard_gen_<id>.py`,
 - **Dialogue journal** `vanguard_dialogues.jsonl`: every `push_user`/`push_assistant` appends one
   JSON line (role/content/ts) via `src/core/shell.rs::log_dialogue_line` — that is the training dataset for
   the Neural Trainer. It is personal correspondence and stays git-ignored on purpose.
+- **Local NN weights** `vanguard_nn.json`: written by `src/core/nn.rs` when the offline fallback
+  (or `/nn train`) trains a model on the dialogue journal, reloaded on the next use. A local
+  artifact like the scripts above — git-ignored; in a fresh checkout it trains on first use.
 - The AI Python-code extractor in `src/core/shell.rs` only matches code fences tagged `python`.
 
 `.gitignore` covers all of the above (`vanguard_gen_*`, `vanguard_app_*`, `vanguard_script_*`,
-`vanguard_tmp_*`, `vanguard_notes.txt`, `*.rs.bak`, `/apps/` — installed apps are copies of
+`vanguard_tmp_*`, `vanguard_notes.txt`, `vanguard_nn.json`, `*.rs.bak`, `/apps/` — installed apps are copies of
 `store/` and stay local — и `vanguard_launch.exe`, который собирает C#-мост запуска), so a
 clean checkout stays clean. The older note that
 "`.gitignore` contains only `/target`" is long obsolete — do not trust it.
@@ -547,7 +551,7 @@ down, and both must stay in sync if you change compile flags). C#: `csc.exe` .NE
 входит в каждую Windows, ни SDK, ни NuGet не нужны (и хелпер `vlaunch`, и `.cs`-входы); вход
 `.csproj` дополнительно требует `dotnet` SDK в PATH (здесь стоит 10.0.302).
 
-Slash-commands: `/help /apps /run <id> /hardware /wipe /reset /exit`. A message whose **first
+Slash-commands: `/help /apps /run <id> /hardware /nn [train] /wipe /reset /exit`. A message whose **first
 word** is a bare terminal command (`help ? dir ls cd type cat cls clear echo start ipconfig
 tasklist systeminfo ver whoami hostname`) is handled locally by `term_bare_command` — dispatch
 is on `parts[0]` alone, so even "help me with X" prints terminal help instead of reaching the
@@ -1117,6 +1121,44 @@ the target file stayed byte-identical.
 
 `cargo check` proves compilation only — the script says so in its own output. There are no tests
 here to catch a behavior change, so review `git diff` before committing anything it applied.
+
+## Local neural network — offline fallback (`src/core/nn.rs`, added 2026-10-28)
+
+Чтобы чат жил без внешнего Ollama, в проект встроена **собственная локальная нейросеть** —
+символьная рекуррентная модель (Elman RNN) на **чистом Rust, без единой новой зависимости**
+(crates.io в этом окружении отдаёт 403, `winapi`/`windows-sys` нет в кэше — см. раздел зависимостей).
+Это не заглушка: в `nn.rs` — настоящий прямой проход, softmax, кросс-энтропия и обучение
+обратным распространением по времени (BPTT) с клиппингом градиента. 9 юнит-тестов живут в
+`cargo test --lib core::nn` (входят в общие 45 passed / 1 ignored).
+
+**Зачем.** Весь ИИ-конвейер держится на внешнем Ollama по HTTP (`spawn_ai_request`). Если демон
+не запущен — раньше чат мертв («Сетевой сбой шины ИИ»). Теперь при недоступном бэкенде ответ
+генерируется **в процессе**, тем же потоком `AiEvent::Delta`, так что UI не отличает источник.
+Это **осознанное упрощение**, а не замена 6.6-гигабайтной qwen: сюда не переносятся
+`reasoning_effort` и JSON-протокол `VanguardAction`. Честная природа модели ниже.
+
+| piece | where | behavior |
+|---|---|---|
+| модель | `core::nn::CharRnn` | эмбеддинг (`EMBED=16`) → скрытый слой `tanh` (`HIDDEN=48`) → softmax; плоские `Vec<f32>` (не `Vec<Vec<_>>`) ради непрерывной памяти в BPTT-цикле; Xavier-инициализация |
+| обучение | `core::nn::NnModel::train` | **усечённое BPTT** окнами `BPTT_WINDOW=24` (полный проход — O(N·H²) и взрывается на живом журнале); корпус обрезается до `MAX_CORPUS_CHARS=4096` (хвост = свежие реплики); SGD + клиппинг `MAX_GRAD` |
+| корпус | `core::nn::corpus` | собственный журнал `vanguard_dialogues.jsonl` (+ заметки), пересобранный в расшифровку `user:/assistant:`; пустой корпус = чистый чекаут = фолбэк честно отказывает |
+| веса на диске | `vanguard_nn.json` | JSON (`serde_json`, уже в дереве); артефакт, в `.gitignore`; в чистом чекауте обучается заново при первом офлайн-ответе |
+| кэш в памяти | `static NN_CACHE: Mutex<Option<NnModel>>` | `Mutex` (не `OnceLock`), потому что `/nn train` переобучает на лету; модель клонируется наружу, чтобы генерация не держала блокировку |
+| фолбэк | `ai_core::nn_offline_fallback` | вызывается из **обоих** error-путей `spawn_ai_request`: транспортная ошибка (`Err(e)`) **и** не-2xx (бэкенд ответил, но с ошибкой — например, модель выгружена по таймауту). Шлёт предупреждение токеном, затем слово-за-словом `Delta`, итог — `ExecuteAction(TextResponse)` (попадает в историю/диалог). `cancel` уважается: Esc/⏹ прерывает и локальную генерацию через `AiEvent::Cancelled` |
+| `/nn` | `shell.rs::handle_command` | `/nn` — статус (архитектура, размер журнала/корпуса, параметры, словарь, энтропия) — **быстрое чтение кэша**, ничего не обучает; `/nn train` — принудительное переобучение с прогрессом по эпохам через `log_tx`/`bg_tasks`; в `/help` добавлено |
+
+**Честность про масштаб.** Корпус на этой машине ~20 реплик (~4.6 КБ), то есть модель обучается
+**наизусть**: она вспоминает стилистику и типовые формулировки журнала, а не сочиняет по-новому.
+Зато фолбэк **работает без сети и без выгрузки VRAM**, а объём корпуса (и качество) растёт
+автоматически по мере ведения диалогов — модель дообучается на своём же журнале. Все числа выше
+называются честно в `/nn`.
+
+**Почему окна BPTT, а не полный проход.** RNN по всей последовательности за один шаг стоил
+O(N·H²) и в debug-сборке уходил за 300 с на тесте — то же сделало бы и живой фолбэк, и
+`/nn train` неприемлемо медленными. Усечённое окно (`BPTT_WINDOW`) ограничивает стоимость шага
+O(window·H²), а сквозной градиент через окна намеренно отсоединяется (truncated BPTT) —
+стандартная практика для обучения RNN на длинных текстах. Скрытое состояние **переносится**
+между окнами (не обнуляется), так что контекст сохраняется.
 
 ## AI backend — local Ollama, configured via env
 

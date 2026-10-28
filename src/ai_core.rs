@@ -192,6 +192,9 @@ pub fn spawn_ai_request(
     cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
+        // Промпт сохраняем для офлайн-фолбэка: если бэкенд недоступен, локальная
+        // нейросеть (core::nn) ответит на тот же текст, тем же потоком AiEvent.
+        let nn_prompt = user_prompt.clone();
         let AiHttpRequest { url, model, key: api_key, body: json_body } =
             match build_request(user_prompt, history, &personality) {
                 Ok(req) => req,
@@ -235,9 +238,16 @@ pub fn spawn_ai_request(
                     let mut raw = String::new();
                     let _ = reader.read_to_string(&mut raw);
                     let reason: String = raw.chars().take(400).collect();
-                    let _ = ui_tx.send(AiEvent::Error(format!(
-                        "Бэкенд [{}] ответил HTTP {}: {}", url, status, reason
-                    )));
+                    // Бэкенд отвечает, но с ошибкой (например, модель выгружена
+                    // по таймауту простоя) — для пользователя это тоже «нет ответа».
+                    // Пробуем локальную нейросеть; причину HTTP всё равно показываем.
+                    let hint = format!("Бэкенд [{}] ответил HTTP {}: {}", url, status, reason);
+                    if nn_offline_fallback(&nn_prompt, &ui_tx, &cancel) {
+                        let _ = ui_tx.send(AiEvent::Token(format!("{}\n", hint)));
+                        let _ = ui_tx.send(AiEvent::Finished);
+                        return;
+                    }
+                    let _ = ui_tx.send(AiEvent::Error(hint));
                     return;
                 }
 
@@ -282,11 +292,61 @@ pub fn spawn_ai_request(
                 }
             }
             Err(e) => {
+                // Бэкенд недоступен (демон не запущен / сеть мертва) — пробуем
+                // локальную нейросеть, иначе чат вообще молчит. См. ветку ниже.
+                if nn_offline_fallback(&nn_prompt, &ui_tx, &cancel) {
+                    let _ = ui_tx.send(AiEvent::Finished);
+                    return;
+                }
                 let _ = ui_tx.send(AiEvent::Error(format!("Сетевой сбой шины ИИ (ureq error): {}", e)));
             }
         }
         let _ = ui_tx.send(AiEvent::Finished);
     });
+}
+
+/// Офлайн-фолбэк: если внешний бэкенд недоступен, отвечает локальная нейросеть
+/// ([`crate::core::nn`]), обученная на собственном журнале диалогов.
+///
+/// Ответ шлётся в **тот же поток** `AiEvent::Delta`, что и стрим Ollama, — UI
+/// не отличает источник. Каждый `Delta` несёт полный нарастающий текст (инвариант
+/// `ai_stream_marker`), поэтому после фолбэка корректно дорисуется `ExecuteAction`.
+///
+/// Возвращает `true`, если фолбэк смог ответить (тогда вызывающий шлёт `Finished`);
+/// `false` — корпус пуст/ошибка, тогда остаётся только честный `Error`.
+/// `cancel` уважается: Esc/⏹ прерывает и локальную генерацию.
+fn nn_offline_fallback(
+    prompt: &str,
+    ui_tx: &Sender<AiEvent>,
+    cancel: &Arc<AtomicBool>,
+) -> bool {
+    // Обучение/генерация — локально и дёшево (десятки килобайт весов), но всё же
+    // не мгновенно на первом запуске: кладём в канал предупреждение, чтобы UI
+    // показал «CORE LNK»-подобный статус до текста ответа.
+    let _ = ui_tx.send(AiEvent::Token(
+        ">> CORE LNK: бэкенд недоступен -> локальная нейросеть (офлайн)\n".to_string(),
+    ));
+
+    match crate::core::nn::offline_reply(prompt, cancel) {
+        Ok(text) => {
+            // Стримим по словам, чтобы ответ «прорисовывался» как настоящий поток.
+            let mut acc = String::new();
+            for word in text.split_inclusive(' ') {
+                if cancel.load(Ordering::Relaxed) {
+                    // Стоп посередине: отдаём частичный текст и разблокируем UI
+                    // через Cancelled — та же дисциплина, что у stream_sse.
+                    let _ = ui_tx.send(AiEvent::Cancelled(acc.trim().to_string()));
+                    return true;
+                }
+                acc.push_str(word);
+                let _ = ui_tx.send(AiEvent::Delta(acc.clone()));
+            }
+            // Итог — валидным TextResponse, чтобы попало в историю и диалог.
+            let _ = ui_tx.send(AiEvent::ExecuteAction(VanguardAction::TextResponse { text }));
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Итог разбора SSE-потока.
