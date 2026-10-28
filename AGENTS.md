@@ -269,11 +269,20 @@ The wiring spans several places and is easy to half-break:
     now only a fallback for when the core is unreachable — keep the two in sync.
   - **Python auto-runs since 2026-10-28** (user: «полностью пишет за меня»). The `python` arm no
     longer prints "запусти `/run <id>` вручную": it writes `vanguard_gen_<id>.py` **and** spawns a
-    background thread that runs it via `VanguardExecutor::execute_script`, streaming stdout/stderr
-    back as `AiEvent::Token` and holding `bg_tasks` so the frame repaints until the log lands —
-    the exact `/run` contour. The reply string ("создан и запущен … вывод ниже") returns immediately.
-    The script still lands in the registry, so `/run <id>` / `/apps` still see it. Rust stays
-    compile-only (rustc), bash stays write-only — auto-run is python-only on purpose.
+    background thread that runs it via `VanguardExecutor::execute_script`, holding `bg_tasks` so the
+    frame repaints until the log lands — the exact `/run` contour. The reply string ("создан и
+    запущен ID: …") returns immediately, **without** claiming "вывод ниже" (the output is no longer
+    synchronous). The script still lands in the registry, so `/run <id>` / `/apps` still see it.
+    Rust stays compile-only (rustc), bash stays write-only — auto-run is python-only on purpose.
+  - **The output feeds back into the model — this is the vibe-coding loop** (added 2026-10-29, user:
+    «может ли она вайбкодить» + «да, полный цикл»). The auto-run thread sends its log (stdout on
+    success, **traceback** on crash) as a new `AiEvent::Executed`, *not* `Token`. `check_ai_stream`
+    pushes it into `messages` via `push_assistant` **and** into the chat, mirroring `ActionOutput`'s
+    marker-insert logic. That is the whole loop: model writes → runs → **sees its own traceback in
+    context** → on «почини его» it reads the real error and emits a fixed script. Without `Executed`
+    the log went only to chat (`Token`) and the model never knew its script crashed. Two consecutive
+    `assistant` turns result (the hollow "Создан ID" then the log) — valid OpenAI-format, no
+    alternation assumed by `build_request`, which copies `(role, content)` verbatim.
 
 ## Module map
 

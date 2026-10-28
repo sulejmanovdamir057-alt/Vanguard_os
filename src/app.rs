@@ -3066,6 +3066,23 @@ impl VanguardOSApp {
                     self.toast(format!("Ядро: {}", short));
                 }
 
+                // Вывод авто-запущенного python-скрипта. Это замыкает вайбкодинг-цикл:
+                // кладём лог (stdout или трейсбек) в историю диалога, чтобы на «почини
+                // его» модель увидела реальную ошибку своего прошлого кода и выдала
+                // исправление — иначе контекст состоял бы из голых «Создан ID: 553».
+                // В чат — как обычное дописывание (не превью), маркер сдвигаем, если
+                // параллельно идёт новый ответ (тот же приём, что у ActionOutput).
+                AiEvent::Executed(text) => {
+                    self.shell.ai_core.push_assistant(&text);
+                    match self.ai_stream_marker {
+                        Some(marker) => {
+                            self.ai_text_area.insert_str(marker, &text);
+                            self.ai_stream_marker = Some(marker + text.len());
+                        }
+                        None => self.ai_text_area.push_str(&text),
+                    }
+                }
+
                 // Генерация остановлена пользователем. То, что модель успела
                 // написать, показываем как обычный ответ (тот же префикс "V: ",
                 // что у execute_ai_action), пустой кусок означает «не успело

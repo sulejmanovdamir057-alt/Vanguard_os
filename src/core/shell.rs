@@ -552,16 +552,22 @@ impl VanguardShell {
                             let log = VanguardExecutor::execute_script(&run_id);
                             match run_tx {
                                 // Пустой хвост "\n\n" не шлём — иначе в чате лишняя пустая строка.
+                                // `Executed`, а не `Token`: событие кладёт вывод в историю
+                                // диалога (см. check_ai_stream) — это и есть вайбкодинг-цикл:
+                                // модель видит stdout/трейсбек своего скрипта и может починить.
                                 Some(tx) if !log.trim().is_empty() => {
-                                    let _ = tx.send(AiEvent::Token(format!("\n{}\n", log)));
+                                    let _ = tx.send(AiEvent::Executed(log));
                                 }
                                 None => println!("{}", log),
                                 _ => {}
                             }
                             run_bg.fetch_sub(1, Ordering::SeqCst);
                         });
+                        // Возврат — только подтверждение запуска. Реальный вывод уходит
+                        // отдельным событием `Executed` (см. выше) и ляжет в историю
+                        // диалога — поэтому фраза «Вывод ниже» здесь была бы ложью.
                         format!(
-                            ">> [ИИ] {}\n>> Создан и запущен Python-скрипт ID: {}. Вывод ниже...\n",
+                            ">> [ИИ] {}\n>> Создан и запущен Python-скрипт ID: {}.\n",
                             description, gen_id
                         )
                     }
