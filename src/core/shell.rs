@@ -549,14 +549,15 @@ impl VanguardShell {
                         let run_bg = Arc::clone(&self.bg_tasks);
                         run_bg.fetch_add(1, Ordering::SeqCst);
                         thread::spawn(move || {
-                            let log = VanguardExecutor::execute_script(&run_id);
+                            // checked: нужен флаг `failed`, чтобы app.rs поднял авто-почин.
+                            let (failed, log) = VanguardExecutor::execute_script_checked(&run_id);
                             match run_tx {
                                 // Пустой хвост "\n\n" не шлём — иначе в чате лишняя пустая строка.
                                 // `Executed`, а не `Token`: событие кладёт вывод в историю
                                 // диалога (см. check_ai_stream) — это и есть вайбкодинг-цикл:
                                 // модель видит stdout/трейсбек своего скрипта и может починить.
                                 Some(tx) if !log.trim().is_empty() => {
-                                    let _ = tx.send(AiEvent::Executed(log));
+                                    let _ = tx.send(AiEvent::Executed { log, failed });
                                 }
                                 None => println!("{}", log),
                                 _ => {}

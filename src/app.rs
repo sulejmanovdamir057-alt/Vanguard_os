@@ -38,6 +38,13 @@ use document::Document;
 /// Файл заметков блокнота. Пишется относительно CWD — как и все артефакты проекта.
 const NOTES_FILE: &str = "vanguard_notes.txt";
 
+/// Сколько авто-повторов делает вайбкодинг-цикл, когда скрипт упал: столько же
+/// автопопыток «почини и перезапусти» после первой ошибки. Лимит обязателен —
+/// без него модель, чей код падает детерминированно (например ModuleNotFoundError
+/// на несуществующий модуль), повторяла бы одну и ту же ошибку вечно.
+/// Сбрасывается при новом пользовательском запросе (см. `send_ai_query`).
+const REPAIR_LIMIT: u8 = 2;
+
 /// Прогулка по истории команд: `dir` = -1 (↑, старше) или +1 (↓, новее). За последней
 /// командой вниз — пустой черновик. Текст поля заменяется, курсор — в конец.
 ///
@@ -532,6 +539,15 @@ pub struct VanguardOSApp {
     /// Стоп запрошен, но `Cancelled` ещё не пришёл: пока `true`, повторный
     /// Esc/кнопка молчит (иначе один стоп долетал бы до следующего стрима).
     ai_stop_pending: bool,
+    /// Хвост трейсбека упавшего авто-запущенного скрипта, ждущий авто-почина.
+    /// `Some` = скрипт упал и есть лимит попыток; откладываем отправку, пока
+    /// не завершится текущий стрим (`Executed` приходит из фонового потока и
+    /// может обгонять `Finished`) и пока пользователь не нажал Esc.
+    repair_pending: Option<String>,
+    /// Сколько авто-повторов уже израсходовано в рамках одного пользовательского
+    /// запроса. Сбрасывается при каждом новом вводе (см. `send_ai_query`), а не
+    /// по Finished — иначе лимит никогда бы не срабатывал.
+    repair_attempts: u8,
     pub ai_event_tx: Sender<AiEvent>,
 }
 
@@ -718,6 +734,8 @@ impl VanguardOSApp {
             ai_stream_marker: None,
             ai_cancel: Arc::new(AtomicBool::new(false)),
             ai_stop_pending: false,
+            repair_pending: None,
+            repair_attempts: 0,
             ai_event_tx,
         };
         // Логи фоновых задач (/run) показываем в GUI-чате, а не в консоли
@@ -1487,6 +1505,10 @@ impl VanguardOSApp {
             // В историю ↑/↓ — только то, что ввёл человек: служебная строка
             // контекста в истории не нужна, в запросе она есть.
             self.push_history(&raw);
+            // Новый пользовательский запрос = свежий бюджет авто-почина
+            // (то же, что в send_ai_query; сбрасываем здесь, а не в общем пути).
+            self.repair_attempts = 0;
+            self.repair_pending = None;
             self.send_ai_query_text(full);
             // Отправили, но остаёмся в панели: спрашивают обычно цепочками.
             self.ai_panel_focus_pending = true;
@@ -2888,6 +2910,12 @@ impl VanguardOSApp {
     pub fn send_ai_query(&mut self) {
         let query = self.user_input.trim().to_string();
         self.user_input.clear();
+        // Новый пользовательский запрос = свежий бюджет авто-почина: сбрасываем
+        // и счётчик, и отложенную попытку (иначе лимит пережил бы чужую задачу).
+        // Сброс идёт здесь, а не в send_ai_query_text: тот вызывается и самим
+        // авто-почином, и сброс на его пути сделал бы цикл бесконечным.
+        self.repair_attempts = 0;
+        self.repair_pending = None;
         self.send_ai_query_text(query);
     }
 
@@ -2948,6 +2976,42 @@ impl VanguardOSApp {
             // Остальное (вывод команды или выход) — та же логика, что у run_shell_command.
             other => self.apply_shell_command(other),
         }
+    }
+
+    /// Строит промпт авто-почина из хвоста трейсбека. Полный лог уже лежит в
+    /// истории (его туда положил `Executed`), поэтому хвост здесь — страховка:
+    /// промпт самодостаточен, даже если историю накрутило.
+    fn repair_prompt(log: &str) -> String {
+        const TAIL: usize = 800;
+        let count = log.chars().count();
+        let tail: String = if count > TAIL {
+            log.chars().skip(count - TAIL).collect()
+        } else {
+            log.to_string()
+        };
+        format!(
+            "Твой предыдущий python-скрипт упал. Исправь ошибку и перезапусти исправленный вариант. Ошибка:\n{}",
+            tail
+        )
+    }
+
+    /// Отложенный авто-почин: шлём промпт, только когда текущий стрим точно
+    /// завершён и не было Esc. `Executed` приходит из фонового потока и может
+    /// обгонять `Finished` — если шлём сразу, запрос отвергнется как «предыдущий
+    /// нейро-поток ещё активен». Лимит попыток считается здесь (см. REPAIR_LIMIT).
+    fn maybe_fire_repair(&mut self) {
+        let Some(prompt) = self.repair_pending.take() else { return };
+        if self.is_ai_streaming || self.ai_stop_pending {
+            // Стрим ещё идёт или человек нажал Esc — вернуть в очередь и ждать.
+            self.repair_pending = Some(prompt);
+            return;
+        }
+        self.repair_attempts += 1;
+        self.ai_text_area.push_str(&format!(
+            "\n>> [CORE] Авто-почин: попытка {} из {}...\n",
+            self.repair_attempts, REPAIR_LIMIT
+        ));
+        self.send_ai_query_text(prompt);
     }
 
     /// Отправляет компиляцию Rust в ядро и возвращает управление сразу: `rustc -O`
@@ -3072,14 +3136,25 @@ impl VanguardOSApp {
                 // исправление — иначе контекст состоял бы из голых «Создан ID: 553».
                 // В чат — как обычное дописывание (не превью), маркер сдвигаем, если
                 // параллельно идёт новый ответ (тот же приём, что у ActionOutput).
-                AiEvent::Executed(text) => {
-                    self.shell.ai_core.push_assistant(&text);
+                AiEvent::Executed { log, failed } => {
+                    self.shell.ai_core.push_assistant(&log);
                     match self.ai_stream_marker {
                         Some(marker) => {
-                            self.ai_text_area.insert_str(marker, &text);
-                            self.ai_stream_marker = Some(marker + text.len());
+                            self.ai_text_area.insert_str(marker, &log);
+                            self.ai_stream_marker = Some(marker + log.len());
                         }
-                        None => self.ai_text_area.push_str(&text),
+                        None => self.ai_text_area.push_str(&log),
+                    }
+                    // Скрипт упал и лимит попыток не исчерпан → готовим авто-почин.
+                    // Откладываем (`repair_pending`), а не шлём сразу: событие приходит
+                    // из фонового потока и может обгонять `Finished`, а новый запрос
+                    // при живом `is_ai_streaming` был бы отвергнут (см. maybe_fire_repair).
+                    if failed
+                        && self.repair_attempts < REPAIR_LIMIT
+                        && !self.ai_stop_pending
+                        && self.repair_pending.is_none()
+                    {
+                        self.repair_pending = Some(Self::repair_prompt(&log));
                     }
                 }
 
@@ -3188,6 +3263,9 @@ impl eframe::App for VanguardOSApp {
         self.handle_boot_input(ctx);
         self.step_boot_logic();
         self.check_ai_stream();
+        // Авто-почин упавшего скрипта: `repair_pending` выставляет `Executed`,
+        // шлём только после завершения стрима (см. maybe_fire_repair).
+        self.maybe_fire_repair();
         // ⏹ Esc во время генерации = стоп (`request_ai_stop`). Считаем **до**
         // отрисовки окон: панель ИИ и «Файлы» тоже ловят Esc, но при живом
         // стриме приоритет у остановки — второй Esc уже закроет их как обычно.

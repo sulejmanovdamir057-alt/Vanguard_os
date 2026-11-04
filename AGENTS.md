@@ -283,6 +283,25 @@ The wiring spans several places and is easy to half-break:
     the log went only to chat (`Token`) and the model never knew its script crashed. Two consecutive
     `assistant` turns result (the hollow "Создан ID" then the log) — valid OpenAI-format, no
     alternation assumed by `build_request`, which copies `(role, content)` verbatim.
+  - **Auto-repair of a crashed script** (added 2026-10-29, «что думаешь делать»): the loop above
+    still needed a human to say «почини его». Now a **failed** auto-run (`execute_script_checked`
+    returns `failed = true`, i.e. non-zero exit) raises `VanguardOSApp::repair_pending` and the app
+    re-sends a repair prompt **by itself**, up to `REPAIR_LIMIT` (= 2) times per user request. The
+    pieces, and the two traps they exist to avoid:
+    - `AiEvent::Executed { log, failed }` carries the failure flag (was `Executed(String)`); the
+      `failed` arm stashes `Some(repair_prompt(&log))` — a short prompt whose tail is the last 800
+      chars of the traceback (the full log is already in history from `push_assistant`).
+    - **Deferral is mandatory**: `Executed` arrives from the auto-run thread and can *outrun*
+      `Finished`. Firing immediately would hit `send_ai_query_text`'s «Предыдущий нейро-поток ещё
+      активен» rejection. So `maybe_fire_repair()` (called right after `check_ai_stream()` every
+      frame) only sends when `!is_ai_streaming && !ai_stop_pending`, otherwise puts the prompt back.
+    - The attempt counter **resets on user input only** — in `send_ai_query` (terminal) and the AI
+      panel submit, *not* in `send_ai_query_text`, because that is also the path `maybe_fire_repair`
+      itself uses; resetting there would make the repair loop infinite. Esc (`ai_stop_pending`)
+      suppresses a pending repair, and a non-failed run clears nothing (loop just ends).
+    - Result: model writes → runs → sees traceback → **auto-fixes and re-runs** up to 2× without
+      any human prompt, then stops. A model that answers with `TextResponse` instead of `CreateScript`
+      also ends the loop naturally (no `Executed` ever fires).
 
 ## Module map
 
