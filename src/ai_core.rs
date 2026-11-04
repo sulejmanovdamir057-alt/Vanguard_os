@@ -546,6 +546,25 @@ mod tests {
         format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{escaped}\"}}}}]}}\n\n")
     }
 
+    /// Полный thinking упирается в дефолтное окно контекста Ollama и возвращает
+    /// ПУСТОЙ ответ (`finish=length, content=0`): размышления съедают контекст и
+    /// вытесняют content. Стена — `num_ctx`, а не `num_predict` (замерено A/B
+    /// 2026-10-29: без num_ctx 2/3 пустых, с num_ctx=16384 — 3/3). Регрессионный
+    /// тест: убрав эти два поля, мы молча вернём баг «пустого чата» при «максимально
+    /// умно» (см. раздел про гибридные модели в AGENTS.md).
+    #[test]
+    fn request_sends_context_headroom_for_thinking() {
+        let req = build_request(
+            "тест".to_string(),
+            vec![],
+            &DronePersonality { loyalty: 1.0, irritability: 0.1, energy: 1.0 },
+        )
+        .expect("build_request не должен падать на пустом env");
+        let body: serde_json::Value = serde_json::from_str(&req.body).expect("тело — валидный JSON");
+        assert_eq!(body["num_ctx"], 16384, "num_ctx даёт thinking запас на контекст");
+        assert_eq!(body["num_predict"], 8192, "num_predict — верхняя граница ответа");
+    }
+
     /// Флаг поднят до первого read_line — поток возвращается с пустым куском
     /// и **не** шлёт ни одного Delta: отмена до первого токена честно
     /// означает «ничего не пришло».
