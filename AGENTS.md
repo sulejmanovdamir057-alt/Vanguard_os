@@ -1268,38 +1268,49 @@ Two traps here:
   `"reasoning_effort": ""`, which Ollama treats inconsistently. Empty now means "omit the field"
   = full thinking, so the guard is `if let Ok(re) && !re.trim().is_empty()`.
 
-**Current configuration: thinking is ON (full), with `num_predict=2048`.** Since 2026-10-28 the user
-explicitly chose «максимально умно, ждать можно», so `VANGUARD_AI_REASONING_EFFORT` is set to the
-**empty string** in the User scope (and in `vanguard_settings.json`) — the field is then omitted from
-the body and the model thinks on its full budget. `build_request` also sends **`num_predict: 2048`**
-(see below — this is the piece that keeps full thinking from returning a blank answer). Measured on
-the real production system prompt, live against Ollama on 2026-10-29, `qwen3.5:9b`:
+**Current configuration: thinking is ON (full), with `num_ctx=16384` + `num_predict=8192`.** Since
+2026-10-28 the user explicitly chose «максимально умно, ждать можно», so
+`VANGUARD_AI_REASONING_EFFORT` is the **empty string** in the User scope (and in
+`vanguard_settings.json`) — the field is then omitted and the model thinks on its full budget.
 
-| config | wall | comp tokens | finish | content chars | reasoning chars |
-|---|---|---|---|---|---|
-| `none` (thinking off) | 3.25 s | 268 | stop | 1106 | 0 |
-| `medium` | 3.42 s | 322 | stop | 703 | 454 |
-| **full (empty) + `num_predict=2048`** | **18.1 s** | 1842 | **stop** | **10127** | 816 |
-| full (empty), no cap | 39.0 s | 4000 | **length** | **1337** (truncated) | 12217 |
-| full + `num_predict=512` | 37.4 s | 3839 | stop | 11701 | 10650 |
+**The wall for full thinking is `num_ctx`, not `num_predict`** (found 2026-10-29 by A/B on the real
+1313-char production system prompt, 3 code prompts, `qwen3.5:9b`, live). Ollama's *default* context
+window is small; runaway reasoning fills it and **squeezes `content` out entirely** — the chat goes
+blank (`finish=length, content=0`). The app never used to send `num_ctx` at all, which is why full
+thinking kept returning empty:
 
-**The `num_predict` cap is not a dead end — it is what makes full thinking safe, but only at a
-*large* value.** The old note here claimed caps truncate before `content` and recommended sending
-none; that conclusion came from *small* caps (64/128/512 on a verbose task) where reasoning ate the
-whole budget. Measured today on a deliberately wordy prompt: **no cap** → the model burned 4000 tokens
-(12217 chars of reasoning) and returned a truncated **1337** chars with `finish_reason:"length"` —
-essentially a blank chat. **`num_predict=2048`** → `finish=stop` and a full **10127** chars of content
-in half the wall time, because the cap forces the model to stop deliberating and write. So the rule
-is: **full thinking + a generous cap (2048) = smart and complete; full thinking + no cap = truncated
-garbage on verbose tasks.** `num_predict` is accepted on both `/api/chat` and `/v1/chat/completions`
-(the app's endpoint), verified live.
+| config | avg wall | nonEmpty | valid protocol | with code |
+|---|---|---|---|---|
+| no `num_ctx` + `num_predict=2048` (what shipped) | 17.7 s | 2/3 | 2/3 | 2/3 |
+| **`num_ctx=16384` + `num_predict=8192`** | **7.1 s** | **3/3** | **3/3** | **3/3** |
 
-Without a cap, full thinking overruns on verbose tasks (row 4): the hybrid model spends its whole
-budget in `reasoning` and returns a thin/truncated `content`. The cap is what makes full thinking
-safe. On short prompts (a one-line script) full thinking costs only ~0.6 s more than `none` and gives
-real reasoning; on long ones it costs ~15 s — the user accepted that trade for «максимально умно».
-Protocol holds in every row. `low`/`medium` remain a poor middle ground (vary 12× between prompts,
-no speed guarantee).
+With headroom the model finishes its reasoning *and* writes the answer — and does it **faster**
+(7 s vs 18 s), because it no longer thrashes against the context wall. `build_request` now sends
+both fields. Ollama clamps `num_ctx` to the model's maximum, so a larger value is always safe.
+
+**Why not just turn thinking off?** Measured 5-way on the same 3 code prompts (2026-10-29):
+
+| config | avg wall | nonEmpty | valid | with code |
+|---|---|---|---|---|
+| 9b **full** thinking, **no `num_ctx`** | 37.3 s | 1/3 | 1/3 | 1/3 |
+| 9b full + `num_ctx=16384` (now shipped) | 7.1 s | 3/3 | 3/3 | 3/3 |
+| 9b `none` (thinking off) | 3.7 s | 3/3 | 2/3 | 2/3 |
+| 9b `low` | 36.9 s | **0/3** | 0/3 | 0/3 |
+| 9b `medium` | 26.7 s | 1/3 | 1/3 | 1/3 |
+| `qwen2.5-coder:7b` (no effort) | 2.9 s | 3/3 | 3/3 | 3/3 |
+
+- **`low`/`medium` are broken on this endpoint** (0–1/3 non-empty) — do not "split the difference"
+  with them; they burn the budget in `reasoning` exactly like full does, but without `num_ctx` they
+  return *nothing*.
+- **`qwen2.5-coder:7b` is the measured code-winner** (3/3 everything, fastest, 2.9 s) and a natural
+  candidate for `VANGUARD_AI_MODEL` if code output matters more than the Russian «Ви» persona — it
+  held the JSON protocol 3/3 here. Not switched by default because chat/persona quality on it is
+  unmeasured (only code prompts were benchmarked).
+- `none` stays the reliable fallback (3/3 content, 2/3 protocol) if thinking is ever turned off.
+
+Protocol holds in every row. `num_predict` alone (without `num_ctx`) does **not** make full thinking
+safe — measured `comp=3646 > num_predict=2048` while `content=0`, i.e. the cap was not the binding
+constraint; the context window was.
 
 Thinking is safe for the app's SSE path: a streamed response carries `delta.reasoning`,
 `delta.content` and `delta.role` as **separate** fields and reasoning never leaks into
@@ -1309,7 +1320,8 @@ the first ~350 chunks, so the chat stays silent while the model thinks: that is 
 not a hang" case, and `is_ai_streaming` holds the input line shut meanwhile.
 
 Three vars are set in the **User** environment scope on this machine: `VANGUARD_AI_MODEL=qwen3.5:9b`,
-`VANGUARD_AI_REASONING_EFFORT=none`, and `OLLAMA_FLASH_ATTENTION=1`. Ollama does **not** autostart
+`VANGUARD_AI_REASONING_EFFORT=` (**empty** = full thinking; set 2026-10-28, kept 2026-10-29), and
+`OLLAMA_FLASH_ATTENTION=1`. Ollama does **not** autostart
 here, so the daemon must be launched manually (`ollama serve`) before `cargo run`, and
 `curl http://localhost:11434/api/ps` shows what is resident.
 
