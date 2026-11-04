@@ -1302,10 +1302,14 @@ both fields. Ollama clamps `num_ctx` to the model's maximum, so a larger value i
 - **`low`/`medium` are broken on this endpoint** (0–1/3 non-empty) — do not "split the difference"
   with them; they burn the budget in `reasoning` exactly like full does, but without `num_ctx` they
   return *nothing*.
-- **`qwen2.5-coder:7b` is the measured code-winner** (3/3 everything, fastest, 2.9 s) and a natural
-  candidate for `VANGUARD_AI_MODEL` if code output matters more than the Russian «Ви» persona — it
-  held the JSON protocol 3/3 here. Not switched by default because chat/persona quality on it is
-  unmeasured (only code prompts were benchmarked).
+- **`qwen2.5-coder:7b` is the measured code-winner** (3/3 everything, fastest, 2.9 s) — but it is
+  **not** a candidate for the default model. Benchmarked on chat/persona (3 Russian prompts through
+  the real system prompt, 2026-10-29): it held the `TextResponse` protocol 3/3 yet produced
+  **garbled roleplay** («братец за братом к Воронову — чайка без крыльев…» on «Кто ты?») and thin
+  answers — it is a code specialist, not a persona model. `qwen3.5:9b` stayed coherent and on-character
+  every time (and now codes reliably thanks to `num_ctx`). So: **9b = default (chat + code),
+  coder:7b = opt-in only** for pure-code work via `VANGUARD_AI_MODEL` where the «Ви» persona matters
+  less than throughput.
 - `none` stays the reliable fallback (3/3 content, 2/3 protocol) if thinking is ever turned off.
 
 Protocol holds in every row. `num_predict` alone (without `num_ctx`) does **not** make full thinking
