@@ -229,6 +229,16 @@ The wiring spans several places and is easy to half-break:
   unescapes via `serde_json::from_str::<String>(&format!("\"{}\"", slice))`. While the model is
   still emitting the JSON header (~first 15 of ~37 chunks) the preview is empty and nothing
   appears — that is expected, not a hang.
+- **Thinking indicator** (`AiEvent::Thinking`, added 2026-10-29): with full reasoning the first
+  ~350 chunks carry `delta.reasoning` and **no** `delta.content`, so the chat used to sit dead
+  silent for 10–30 s and read as a hang. `stream_sse` now sends `Thinking` **once** per stream on
+  the first non-empty reasoning chunk while `accumulated` is still empty (hundreds of reasoning
+  chunks follow; neither side wants them). The handler does the minimum: if `ai_stream_marker` is
+  `None`, it sets it and pushes `>> [CORE] Модуль думает...` — i.e. it **opens the preview region
+  itself**, so the first `Delta`, `ExecuteAction`, `Error` or `Cancelled` erases the indicator with
+  the very same `truncate(marker)` they already use. That is why no extra state field exists and
+  why a repeat `Thinking` is a no-op (`marker.is_some()`). Thinking-off configs emit no reasoning
+  chunks, so `none` never shows the line.
 - `app.rs` holds `ai_stream_marker: Option<usize>` = `ai_text_area.len()` captured on the first
   `Delta`. Every `Delta` truncates back to it and rewrites `"V: " + preview`; `ExecuteAction` and
   `Error` truncate to it before pushing the final output. The `V: ` is **duplicated on purpose** —
@@ -1320,8 +1330,9 @@ Thinking is safe for the app's SSE path: a streamed response carries `delta.reas
 `delta.content` and `delta.role` as **separate** fields and reasoning never leaks into
 `content` — checked on a real 361-chunk stream, whose assembled content was clean
 `{ "response": "2 + 2 = 4" }`. The visible cost is that `extract_preview` finds no `"text"` for
-the first ~350 chunks, so the chat stays silent while the model thinks: that is the "expected,
-not a hang" case, and `is_ai_streaming` holds the input line shut meanwhile.
+the first ~350 chunks, so nothing of the *answer* shows while the model thinks — the chat now says
+`>> [CORE] Модуль думает...` instead of sitting silent (see the `AiEvent::Thinking` bullet), and
+`is_ai_streaming` holds the input line shut meanwhile.
 
 Three vars are set in the **User** environment scope on this machine: `VANGUARD_AI_MODEL=qwen3.5:9b`,
 `VANGUARD_AI_REASONING_EFFORT=` (**empty** = full thinking; set 2026-10-28, kept 2026-10-29), and

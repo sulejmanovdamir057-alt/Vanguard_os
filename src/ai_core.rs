@@ -25,6 +25,11 @@ pub enum VanguardAction {
 pub enum AiEvent {
     Token(String),               // Одиночный служебный токен (лог подключения и т.п.)
     Delta(String),               // Полный нарастающий превью ответа: чат замещает этим участком
+    /// Модель думает: пришли первые чанки `delta.reasoning` при **пустом** content.
+    /// Без этого события полный thinking молчит в чате 10–30 с и выглядит как зависание.
+    /// UI открывает им регион превью (ставит `ai_stream_marker`), так что первый `Delta`
+    /// сотрёт индикатор той же механикой, что и любое превью. Шлётся **один раз** за стрим.
+    Thinking,
     ExecuteAction(VanguardAction), // Конечная команда (запуск кода, скрипта, команды)
     /// Результат тяжёлого действия, выполненного в ЯДРЕ по IPC (компиляция
     /// rustc, сохранение скрипта): идёт в чат и в историю диалога — как
@@ -189,7 +194,8 @@ fn build_request(
     // reasoning уходит в отдельное поле delta.reasoning
     // и не попадает в content (проверено на реальном потоке), поэтому чат остаётся чистым.
     // Единственная цена — ~350 пустых чанков до начала ответа: превью в чате молчит,
-    // пока модель думает. Поставьте VANGUARD_AI_REASONING_EFFORT=none, если нужна скорость.
+    // пока модель думает (этому против стоит AiEvent::Thinking — индикатор
+    // «Модуль думает...»). Поставьте VANGUARD_AI_REASONING_EFFORT=none, если нужна скорость.
     // "none" принимается всеми моделями (7b и deepseek-r1 отвечают http 200), а вот "medium"
     // на не-thinking модели даёт 400 "does not support thinking" — поэтому по умолчанию
     // переменная пуста и поле не шлётся вовсе.
@@ -411,6 +417,9 @@ fn stream_sse<R: BufRead>(
     let mut accumulated = String::new(); // весь content, как его собрала модель
     let mut shown = String::new();       // что уже ушло в чат
     let mut line = String::new();
+    // Индикатор «модуль думает» — один раз за стрим: reasoning-чанков приходят
+    // сотни, слать событие на каждый бессмысленно (UI всё равно отсекает повторы).
+    let mut thinking_sent = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -436,6 +445,16 @@ fn stream_sse<R: BufRead>(
             Ok(v) => v,
             Err(_) => continue, // один битый чанк не должен ронять весь ответ
         };
+        // Первый чанк размышлений при пустом content = «модуль думает»: иначе чат
+        // молчит весь reasoning (10–30 с при полном thinking) и выглядит как зависание.
+        // Как только пошёл content, индикатор больше не нужен — его смоет первый Delta.
+        if accumulated.is_empty()
+            && !thinking_sent
+            && chunk["choices"][0]["delta"]["reasoning"].as_str().is_some_and(|r| !r.is_empty())
+        {
+            thinking_sent = true;
+            let _ = ui_tx.send(AiEvent::Thinking);
+        }
         if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
             if piece.is_empty() {
                 continue;
@@ -563,6 +582,32 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&req.body).expect("тело — валидный JSON");
         assert_eq!(body["num_ctx"], 16384, "num_ctx даёт thinking запас на контекст");
         assert_eq!(body["num_predict"], 8192, "num_predict — верхняя граница ответа");
+    }
+
+    /// Первый чанк `delta.reasoning` при ещё пустом content шлёт ровно ОДИН
+    /// `Thinking` (индикатор «модуль думает» в чате), а последующий content идёт
+    /// обычным `Delta`. Повторные reasoning-чанки событие не дублируют — их приходят
+    /// сотни, и UI отсекает их условием маркера, но и слать их зря не нужно.
+    #[test]
+    fn reasoning_chunk_emits_single_thinking_before_content() {
+        let reason = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Считаю\"}}]}\n\n";
+        let input = format!(
+            "{}{}{}data: [DONE]\n\n",
+            reason,
+            reason,
+            data_line("{\"action_type\":\"TextResponse\",\"payload\":{\"text\":\"OK\"}}")
+        );
+        let (tx, rx) = mpsc::channel::<AiEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let out = stream_sse(&mut Cursor::new(input.into_bytes()), &tx, &stop).unwrap();
+        assert!(matches!(out, SseOutcome::Done(_)), "поток должен дойти до конца");
+        assert!(matches!(rx.try_recv().unwrap(), AiEvent::Thinking), "первое событие — Thinking");
+        match rx.try_recv().unwrap() {
+            AiEvent::Delta(preview) => assert_eq!(preview, "OK"),
+            _ => panic!("второе событие — Delta"),
+        }
+        assert!(rx.try_recv().is_err(), "Thinking уходит один раз за стрим");
     }
 
     /// Флаг поднят до первого read_line — поток возвращается с пустым куском
