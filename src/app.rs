@@ -3069,10 +3069,18 @@ impl VanguardOSApp {
         // фоновой задачи (/run) зависнет в очереди до следующего запроса.
         while let Ok(event) = self.ai_channel_rx.try_recv() {
             match event {
-                // Служебный токен (лог подключения или вывод /run) — обычное дописывание.
-                AiEvent::Token(text) => {
-                    self.ai_text_area.push_str(&text);
-                }
+                // Служебный токен (лог подключения, вывод /run или объяснение
+                // повтора «thinking израсходовал окно»). Если сейчас идёт ответ ИИ,
+                // вставляем ПЕРЕД превью по маркеру: иначе следующий Delta перетёр бы
+                // строку своим truncate(marker), и объяснение («почему дважды ждал»)
+                // молча исчезло бы — тот же приём, что у ActionOutput/Executed.
+                AiEvent::Token(text) => match self.ai_stream_marker {
+                    Some(marker) => {
+                        self.ai_text_area.insert_str(marker, &text);
+                        self.ai_stream_marker = Some(marker + text.len());
+                    }
+                    None => self.ai_text_area.push_str(&text),
+                },
 
                 // Модуль думает (полный thinking): первые чанки reasoning приходят
                 // БЕЗ content, и чат молчал бы 10–30 с, выглядя как зависание.

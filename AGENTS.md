@@ -239,6 +239,13 @@ The wiring spans several places and is easy to half-break:
   the very same `truncate(marker)` they already use. That is why no extra state field exists and
   why a repeat `Thinking` is a no-op (`marker.is_some()`). Thinking-off configs emit no reasoning
   chunks, so `none` never shows the line.
+- **`AiEvent::Token` is marker-aware** (2026-11-09): it used to be a plain `push_str`, so a token
+  arriving *while* a stream was in flight was silently erased by the next `Delta`'s
+  `truncate(marker)`. That mattered as soon as the core started explaining itself mid-stream
+  (`>> [CORE] thinking израсходовал окно контекста — повторяю...`, `>> [CORE] поднимаю локальную
+  Ollama...`): the user paid for a double wait and never learned why. The arm now follows the
+  `ActionOutput`/`Executed` idiom — `insert_str(marker, text)` plus `marker += text.len()`. Do not
+  "simplify" it back to `push_str`.
 - `app.rs` holds `ai_stream_marker: Option<usize>` = `ai_text_area.len()` captured on the first
   `Delta`. Every `Delta` truncates back to it and rewrites `"V: " + preview`; `ExecuteAction` and
   `Error` truncate to it before pushing the final output. The `V: ` is **duplicated on purpose** —
