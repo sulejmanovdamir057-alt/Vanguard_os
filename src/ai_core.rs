@@ -1238,6 +1238,69 @@ mod tests {
         println!("autostart: было_запущено={was_up}, теперь_отвечает=true");
     }
 
+    /// Живой сквозной прогон **настоящего** контура: реальный демон, реальная модель,
+    /// production-промпт личности, стриминг, разбор и (если понадобится) повтор без
+    /// thinking. Не входит в обычный прогон: стоит 10–40 с и зависит от того, какая
+    /// модель загружена. `cargo test --lib live_chat_round_trip -- --ignored --nocapture`
+    #[test]
+    #[ignore = "живой тест: ходит в настоящую Ollama"]
+    fn live_chat_round_trip() {
+        let url = configured_url();
+        assert!(
+            backend_alive(&url),
+            "бэкенд {} не отвечает — сначала подними демон (`ollama serve`)",
+            url
+        );
+
+        let (tx, rx) = mpsc::channel::<AiEvent>();
+        let t0 = std::time::Instant::now();
+        spawn_ai_request(
+            "Напиши python-скрипт: выведи 2+2".to_string(),
+            vec![],
+            DronePersonality { loyalty: 1.0, irritability: 0.1, energy: 1.0 },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut action = None;
+        let mut thinking = false;
+        let mut tokens = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(180)) {
+                Ok(AiEvent::ExecuteAction(a)) => action = Some(a),
+                Ok(AiEvent::Thinking) => thinking = true,
+                Ok(AiEvent::Token(t)) => tokens.push(t),
+                Ok(AiEvent::Finished) => break,
+                Ok(AiEvent::Error(e)) => panic!("живой запрос упал: {e}"),
+                Ok(_) => {}
+                Err(e) => panic!("события не пришли: {e}"),
+            }
+        }
+        let elapsed = t0.elapsed();
+
+        // Требование не к формату ответа (модель вправе ответить текстом), а к
+        // контуру: действие дошло, чат не пуст, ошибки нет.
+        let summary = match &action {
+            Some(VanguardAction::TextResponse { text }) => format!("text({} симв.)", text.len()),
+            Some(VanguardAction::CreateScript { language, code, .. }) => {
+                assert!(!code.trim().is_empty(), "пустой код скрипта");
+                format!("script({}, {} симв.)", language, code.len())
+            }
+            Some(VanguardAction::SystemCommand { command }) => format!("command({})", command),
+            None => panic!("до чата не дошло ни одного действия"),
+        };
+        if let Some(VanguardAction::TextResponse { text }) = &action {
+            assert!(!text.trim().is_empty(), "пустой текстовый ответ");
+        }
+        println!(
+            "round trip: {} за {:.1} с, thinking={}, токенов={}",
+            summary,
+            elapsed.as_secs_f64(),
+            thinking,
+            tokens.len()
+        );
+    }
+
     /// Флаг поднят до первого read_line — поток возвращается с пустым куском    /// и **не** шлёт ни одного Delta: отмена до первого токена честно
     /// означает «ничего не пришло».
     #[test]
