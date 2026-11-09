@@ -1249,6 +1249,11 @@ fields instead of the timings.
 `OLLAMA_FLASH_ATTENTION=1` is set in the **User** environment scope; it only reaches the daemon
 on restart, so a freshly booted shell or a reinstalled Ollama may not have it.
 
+`OLLAMA_CONTEXT_LENGTH=16384` is also set in the **User** scope (2026-11-09) and is the one that
+decides whether full thinking returns an answer at all — see "The wall for full thinking is the
+DAEMON's context window" below. It, too, only reaches a restarted daemon. Verify with
+`curl http://localhost:11434/api/ps` (`context_length`), never by trusting the request body.
+
 ### Hybrid (thinking) models — `reasoning_effort`, not `think`
 
 The default `qwen3.5:9b` (6.6 GB, 100% GPU, same as 7b) is a **hybrid** model: left to itself it
@@ -1283,27 +1288,60 @@ Two traps here:
 `VANGUARD_AI_REASONING_EFFORT` is the **empty string** in the User scope (and in
 `vanguard_settings.json`) — the field is then omitted and the model thinks on its full budget.
 
-**The wall for full thinking is `num_ctx`, not `num_predict`** (found 2026-10-29 by A/B on the real
-1313-char production system prompt, 3 code prompts, `qwen3.5:9b`, live). Ollama's *default* context
-window is small; runaway reasoning fills it and **squeezes `content` out entirely** — the chat goes
-blank (`finish=length, content=0`). The app never used to send `num_ctx` at all, which is why full
-thinking kept returning empty:
+**The wall for full thinking is the DAEMON's context window, and `/v1` `num_ctx` does not set it**
+(corrected 2026-11-09; the 2026-10-29 note below was a wrong attribution — see "The 2026-10-29
+`num_ctx` conclusion was noise"). With Ollama's default window (4096) runaway reasoning fills it and
+**squeezes `content` out entirely**: measured `comp=3653` at a ~443-token prompt (= 4096 − prompt)
+with `finish=length, content=0`, i.e. a blank chat. The prompt itself was never the limit
+(`qwen35.context_length` is 262144).
+
+**Proof that `num_ctx` in the request body is ignored.** `/api/ps` reports the *actually loaded*
+context, which is the ground truth:
+
+| request | loaded ctx after (`api/ps`) |
+|---|---|
+| `POST /v1/chat/completions` with `"num_ctx": 16384` | **4096** (unchanged) |
+| `POST /api/chat` with `"options": {"num_ctx": 16384}` | **16384** |
+
+`num_ctx` is an Ollama-native option; the OpenAI-compatible endpoint takes only OpenAI fields and
+silently drops it. So every `/v1` request kept reloading the model at 4096 while the body claimed
+16384 — which is exactly why the answer went blank whenever reasoning got long.
+
+**The fix is daemon-level**: `OLLAMA_CONTEXT_LENGTH=16384` in the **User** env scope (set 2026-11-09
+on this machine), then restart `ollama serve`. Measured after the restart, same prompts, app-shaped
+requests: **4/4 non-empty, all `finish=stop`** — including the CSV prompt that failed 100% before
+(and `api/ps` now stays at 16384 across `/v1` calls).
+
+**Plus a code-level guarantee, because the app cannot control the daemon config**: if a stream ends
+with empty content *and* reasoning chunks had arrived, `spawn_ai_request` retries **once** with
+`reasoning_effort: "none"` (`without_thinking()` rewrites the already-serialised body) and prints
+`>> [CORE] thinking израсходовал окно контекста — повторяю без размышлений...`. Without the daemon
+variable the user gets a real answer in 1–4 s instead of a blank chat. `SseOutcome::Done` carries
+`reasoning_seen` precisely so this decision is a measurement, not a guess.
+
+### The 2026-10-29 `num_ctx` conclusion was noise
+
+Measured 2026-10-29 on the real 1313-char prompt, 3 code prompts, `qwen3.5:9b`:
 
 | config | avg wall | nonEmpty | valid protocol | with code |
 |---|---|---|---|---|
-| no `num_ctx` + `num_predict=2048` (what shipped) | 17.7 s | 2/3 | 2/3 | 2/3 |
-| **`num_ctx=16384` + `num_predict=8192`** | **7.1 s** | **3/3** | **3/3** | **3/3** |
+| no `num_ctx` + `num_predict=2048` | 17.7 s | 2/3 | 2/3 | 2/3 |
+| `num_ctx=16384` + `num_predict=8192` | 7.1 s | 3/3 | 3/3 | 3/3 |
 
-With headroom the model finishes its reasoning *and* writes the answer — and does it **faster**
-(7 s vs 18 s), because it no longer thrashes against the context wall. `build_request` now sends
-both fields. Ollama clamps `num_ctx` to the model's maximum, so a larger value is always safe.
+That looked like causation and was written down as such. It was not: **both** configurations ran on
+a 4096 window (see the table above), so the difference was sampling variance — the same prompt flips
+between `content=0` and a good answer run to run. The honest reading of that table is only that
+"full thinking on a small window is flaky". `build_request` still sends `num_ctx=16384`
+(harmless, honored by non-Ollama servers) but the comment there now says outright that Ollama
+ignores it.
 
-**Why not just turn thinking off?** Measured 5-way on the same 3 code prompts (2026-10-29):
+**Why not just turn thinking off?** Measured 5-way on the same 3 code prompts (2026-10-29, all at the
+default 4096 window):
 
 | config | avg wall | nonEmpty | valid | with code |
 |---|---|---|---|---|
 | 9b **full** thinking, **no `num_ctx`** | 37.3 s | 1/3 | 1/3 | 1/3 |
-| 9b full + `num_ctx=16384` (now shipped) | 7.1 s | 3/3 | 3/3 | 3/3 |
+| 9b full + `num_ctx=16384` in body (ignored) | 7.1 s | 3/3 | 3/3 | 3/3 |
 | 9b `none` (thinking off) | 3.7 s | 3/3 | 2/3 | 2/3 |
 | 9b `low` | 36.9 s | **0/3** | 0/3 | 0/3 |
 | 9b `medium` | 26.7 s | 1/3 | 1/3 | 1/3 |
@@ -1338,9 +1376,10 @@ the first ~350 chunks, so nothing of the *answer* shows while the model thinks �
 `>> [CORE] Модуль думает...` instead of sitting silent (see the `AiEvent::Thinking` bullet), and
 `is_ai_streaming` holds the input line shut meanwhile.
 
-Three vars are set in the **User** environment scope on this machine: `VANGUARD_AI_MODEL=qwen3.5:9b`,
-`VANGUARD_AI_REASONING_EFFORT=` (**empty** = full thinking; set 2026-10-28, kept 2026-10-29), and
-`OLLAMA_FLASH_ATTENTION=1`. Ollama does **not** autostart
+Four vars are set in the **User** environment scope on this machine: `VANGUARD_AI_MODEL=qwen3.5:9b`,
+`VANGUARD_AI_REASONING_EFFORT=` (**empty** = full thinking; set 2026-10-28, kept 2026-10-29),
+`OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_CONTEXT_LENGTH=16384` (set 2026-11-09 — without it the daemon
+loads a 4096 window and full thinking returns empty answers). Ollama does **not** autostart
 here, so the daemon must be launched manually (`ollama serve`) before `cargo run`, and
 `curl http://localhost:11434/api/ps` shows what is resident.
 

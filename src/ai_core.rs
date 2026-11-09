@@ -169,17 +169,23 @@ fn build_request(
         "keep_alive": keep_alive
     });
 
-    // КОНТЕКСТ — а не кап, решает, вернёт ли полный thinking пустой ответ.
-    // Замерено живьём 2026-10-29 A/B на реальном 1313-символьном промпте production,
-    // qwen3.5:9b, полный thinking, 3 кодовых запроса:
-    //   БЕЗ num_ctx (дефолт Ollama) + num_predict=2048 -> 2/3 непустых, 17.7 с,
-    //     один ответ `finish=length, content=0` (пустой чат): размышления упирались
-    //     в дефолтное окно контекста и вытесняли content.
-    //   num_ctx=16384 + num_predict=8192            -> 3/3 непустых, 7.1 с, все валидны.
-    // Т.е. стена — это `num_ctx`, а не `num_predict`: reasoning съедал дефолтное окно,
-    // и content просто не помещался. С запасом по контексту модель додумывает и успевает
-    // НАПИСАТЬ ответ, причём быстрее (без «упирания в стену»). Поэтому шлём и то, и другое.
-    // Ollama при необходимости клампает num_ctx под максимум модели — лишнего не бывает.
+    // ВНИМАНИЕ: `/v1/chat/completions` у Ollama **игнорирует** `num_ctx` из тела —
+    // проверено 2026-11-09 по `api/ps`: запрос с num_ctx=16384 оставляет загруженный
+    // инстанс на дефолтных 4096, а нативный `/api/chat` с `options.num_ctx` поднимает
+    // окно до 16384. Поле оставлено для серверов, которые его чтят; полагаться на него
+    // в Ollama нельзя.
+    //
+    // Реальная стена — окно контекста демона. При дефолтных 4096 на болтливой задаче
+    // reasoning занимает всё окно (замерено: comp=3653 при промпте ~443 токена, т.е.
+    // 4096-443), и `content` не остаётся вовсе: `finish=length, content=0`, пустой чат.
+    // Лечится на уровне демона — `OLLAMA_CONTEXT_LENGTH=16384` в User-скоупе (после
+    // выставления замерено 4/4 непустых и `finish=stop` на тех же промптах).
+    // Код обязан работать и без этой настройки, поэтому в `spawn_ai_request` есть
+    // повтор без thinking при пустом content (см. `without_thinking`).
+    //
+    // `num_predict` — верхняя граница ответа вместе с reasoning; она меньше окна,
+    // поэтому сама по себе пустого ответа не вызывает, но без запаса по контексту
+    // бесполезна.
     body["num_ctx"] = serde_json::json!(16384);
     body["num_predict"] = serde_json::json!(8192);
 
@@ -260,87 +266,160 @@ pub fn spawn_ai_request(
                 .build(),
         );
 
-        match agent.post(url.as_str())
-            .header("Authorization", &format!("Bearer {}", api_key))
-            .header("Content-Type", "application/json")
-            .send(json_body) // В ureq 3.x отправка контента идет через .send()
-        {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                // into_reader() отдаёт потоковый читатель: тело приходит кусками, а не
-                // целиком, поэтому стриминг возможен без отдельного HTTP-клиента.
-                let mut reader = BufReader::new(response.into_body().into_reader());
+        // Одна повторная попытка без thinking — только для «content пуст, а reasoning
+        // был». Причина измерена 2026-11-09: Ollama грузит модель с окном 4096 по
+        // умолчанию, `/v1/chat/completions` игнорирует `num_ctx` из тела (проверено по
+        // `api/ps`: ctx оставался 4096), поэтому на болтливой задаче размышления
+        // занимают всё окно (3653 токена при промпте ~443) и content не остаётся вовсе —
+        // чат пустой. Повтор без thinking укладывается в 1-4 с и отдаёт ответ.
+        // Дефолт демона лечится `OLLAMA_CONTEXT_LENGTH` (см. AGENTS.md), но код не имеет
+        // права на это рассчитывать: пользователь мог её не ставить.
+        let mut body = json_body;
+        let mut retried_without_thinking = false;
 
-                // Ошибка провайдера: читаем тело целиком, чтобы показать реальную причину
-                if !(200..300).contains(&status) {
-                    let mut raw = String::new();
-                    let _ = reader.read_to_string(&mut raw);
-                    let reason: String = raw.chars().take(400).collect();
-                    // Бэкенд отвечает, но с ошибкой (например, модель выгружена
-                    // по таймауту простоя) — для пользователя это тоже «нет ответа».
-                    // Пробуем локальную нейросеть; причину HTTP всё равно показываем.
+        loop {
+            match attempt_request(&agent, &url, &api_key, &body, &ui_tx, &cancel) {
+                // Ошибка провайдера: показываем реальную причину из тела, а не голый код.
+                // Бэкенд отвечает, но с ошибкой (например, модель выгружена по таймауту
+                // простоя) — для пользователя это тоже «нет ответа», поэтому сначала
+                // пробуем локальную нейросеть.
+                Attempt::Http { status, reason } => {
                     let hint = format!("Бэкенд [{}] ответил HTTP {}: {}", url, status, reason);
                     if nn_offline_fallback(&nn_prompt, &ui_tx, &cancel) {
                         let _ = ui_tx.send(AiEvent::Token(format!("{}\n", hint)));
-                        let _ = ui_tx.send(AiEvent::Finished);
-                        return;
+                        break;
                     }
                     let _ = ui_tx.send(AiEvent::Error(hint));
                     return;
                 }
-
-                // Разбор потока — отдельная функция: протокол Ollama проверяется сам по себе.
-                match stream_sse(&mut reader, &ui_tx, &cancel) {
-                    Err(msg) => {
-                        let _ = ui_tx.send(AiEvent::Error(msg));
-                        return;
-                    }
-                    // Стоп посередине: частичная оболочка превращается в
-                    // показываемый текст тем же экстрактором, что и превью
-                    // во время стрима, — в чате не может появиться сырой JSON.
-                    // Finished НЕ шлём: обе ветки ниже — конец события, а
-                    // `Cancelled` сам разблокирует терминал в UI.
-                    Ok(SseOutcome::Cancelled(partial)) => {
-                        let text = match serde_json::from_str::<VanguardAction>(&partial) {
-                            // Успела цельная команда — отдаём её текст как есть.
-                            Ok(VanguardAction::TextResponse { text }) => text,
-                            _ => extract_preview(&partial),
-                        };
-                        let _ = ui_tx.send(AiEvent::Cancelled(text));
-                        return;
-                    }
-                    Ok(SseOutcome::Done(accumulated)) => {
-                        if accumulated.is_empty() {
-                            let _ = ui_tx
-                                .send(AiEvent::Error("Бэкенд не вернул ни одного токена".to_string()));
-                            return;
-                        }
-                        // Финальная сборка: накопленный JSON уже цельный
-                        match serde_json::from_str::<VanguardAction>(&accumulated) {
-                            Ok(action) => {
-                                let _ = ui_tx.send(AiEvent::ExecuteAction(action));
-                            }
-                            Err(_) => {
-                                // Модель не уложилась в протокол — выводим как обычный текст
-                                let fallback_action = VanguardAction::TextResponse { text: accumulated };
-                                let _ = ui_tx.send(AiEvent::ExecuteAction(fallback_action));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
                 // Бэкенд недоступен (демон не запущен / сеть мертва) — пробуем
-                // локальную нейросеть, иначе чат вообще молчит. См. ветку ниже.
-                if nn_offline_fallback(&nn_prompt, &ui_tx, &cancel) {
-                    let _ = ui_tx.send(AiEvent::Finished);
+                // локальную нейросеть, иначе чат вообще молчит.
+                Attempt::Net(err) => {
+                    if nn_offline_fallback(&nn_prompt, &ui_tx, &cancel) {
+                        break;
+                    }
+                    let _ = ui_tx
+                        .send(AiEvent::Error(format!("Сетевой сбой шины ИИ (ureq error): {}", err)));
                     return;
                 }
-                let _ = ui_tx.send(AiEvent::Error(format!("Сетевой сбой шины ИИ (ureq error): {}", e)));
+                // Поток порвался посередине: локальный фолбэк тут не поможет —
+                // это не «нет бэкенда», а сбой чтения конкретного ответа.
+                Attempt::StreamErr(msg) => {
+                    let _ = ui_tx.send(AiEvent::Error(msg));
+                    return;
+                }
+                // Стоп посередине: частичная оболочка превращается в показываемый текст
+                // тем же экстрактором, что и превью во время стрима, — в чате не может
+                // появиться сырой JSON. Finished НЕ шлём: `Cancelled` сам разблокирует
+                // терминал в UI.
+                Attempt::Cancelled(partial) => {
+                    let text = match parse_action(&partial) {
+                        // Успела цельная команда — отдаём её текст как есть.
+                        Some(VanguardAction::TextResponse { text }) => text,
+                        _ => extract_preview(&partial),
+                    };
+                    let _ = ui_tx.send(AiEvent::Cancelled(text));
+                    return;
+                }
+                Attempt::Done { text, reasoning_seen } => {
+                    if text.trim().is_empty() {
+                        if reasoning_seen && !retried_without_thinking {
+                            retried_without_thinking = true;
+                            body = without_thinking(&body);
+                            let _ = ui_tx.send(AiEvent::Token(
+                                ">> [CORE] thinking израсходовал окно контекста — повторяю без размышлений (лечится OLLAMA_CONTEXT_LENGTH=16384 в окружении демона)...\n"
+                                    .to_string(),
+                            ));
+                            continue;
+                        }
+                        let _ = ui_tx
+                            .send(AiEvent::Error("Бэкенд не вернул ни одного токена".to_string()));
+                        return;
+                    }
+                    // Финальная сборка: накопленный JSON уже цельный
+                    match parse_action(&text) {
+                        Some(action) => {
+                            let _ = ui_tx.send(AiEvent::ExecuteAction(action));
+                        }
+                        None => {
+                            // Модель не уложилась в протокол — выводим как обычный текст
+                            let fallback_action = VanguardAction::TextResponse { text };
+                            let _ = ui_tx.send(AiEvent::ExecuteAction(fallback_action));
+                        }
+                    }
+                    break;
+                }
             }
         }
         let _ = ui_tx.send(AiEvent::Finished);
     });
+}
+
+/// Исход одной сетевой попытки. Отдельный тип, потому что «нет бэкенда»
+/// (`Net`), «бэкенд ответил ошибкой» (`Http`) и «поток порвался» (`StreamErr`)
+/// обрабатываются в `spawn_ai_request` по-разному: первые два пробуют локальную
+/// нейросеть, третий — нет.
+enum Attempt {
+    Done { text: String, reasoning_seen: bool },
+    Cancelled(String),
+    Http { status: u16, reason: String },
+    Net(String),
+    StreamErr(String),
+}
+
+/// Один POST + разбор SSE. Ничего в канал не шлёт, кроме `Delta`/`Thinking`
+/// самого стрима: решение, что делать с исходом, принимает вызывающий.
+fn attempt_request(
+    agent: &Agent,
+    url: &str,
+    api_key: &str,
+    body: &str,
+    ui_tx: &Sender<AiEvent>,
+    cancel: &AtomicBool,
+) -> Attempt {
+    let response = match agent
+        .post(url)
+        .header("Authorization", &format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .send(body) // В ureq 3.x отправка контента идет через .send()
+    {
+        Ok(r) => r,
+        Err(e) => return Attempt::Net(e.to_string()),
+    };
+
+    let status = response.status().as_u16();
+    // into_reader() отдаёт потоковый читатель: тело приходит кусками, а не
+    // целиком, поэтому стриминг возможен без отдельного HTTP-клиента.
+    let mut reader = BufReader::new(response.into_body().into_reader());
+
+    if !(200..300).contains(&status) {
+        // Тело ошибки читаем целиком — провайдер объясняет причину именно там.
+        let mut raw = String::new();
+        let _ = reader.read_to_string(&mut raw);
+        return Attempt::Http { status, reason: raw.chars().take(400).collect() };
+    }
+
+    match stream_sse(&mut reader, ui_tx, cancel) {
+        Ok(SseOutcome::Done { text, reasoning_seen }) => Attempt::Done { text, reasoning_seen },
+        Ok(SseOutcome::Cancelled(partial)) => Attempt::Cancelled(partial),
+        Err(msg) => Attempt::StreamErr(msg),
+    }
+}
+
+/// То же тело запроса, но с `reasoning_effort: "none"` — повтор после пустого
+/// ответа, когда размышления израсходовали окно контекста.
+///
+/// Работаем с уже сериализованным телом, а не с `build_request`: там режим берётся
+/// из env, и второй проход всё равно вернул бы то же самое. Нераспарсившееся тело
+/// возвращаем как есть — повтор тогда просто упрётся в тот же лимит, зато не паникуем.
+fn without_thinking(body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(mut v) => {
+            v["reasoning_effort"] = serde_json::Value::String("none".to_string());
+            serde_json::to_string(&v).unwrap_or_else(|_| body.to_string())
+        }
+        Err(_) => body.to_string(),
+    }
 }
 
 /// Офлайн-фолбэк: если внешний бэкенд недоступен, отвечает локальная нейросеть
@@ -390,7 +469,11 @@ fn nn_offline_fallback(
 /// Итог разбора SSE-потока.
 enum SseOutcome {
     /// Поток дошёл до конца — собранная JSON-оболочка целиком.
-    Done(String),
+    /// `reasoning_seen` = модель успела прислать чанки размышлений: если при этом
+    /// `text` пуст, значит размышления съели всё окно контекста и ответа не осталось
+    /// (см. `without_thinking` — по этому признаку `spawn_ai_request` повторяет
+    /// запрос без thinking).
+    Done { text: String, reasoning_seen: bool },
     /// Пользователь остановил генерацию: то, что модель успела написать до
     /// отмены (может быть неполной JSON-оболочкой и даже пустой строкой).
     Cancelled(String),
@@ -470,7 +553,54 @@ fn stream_sse<R: BufRead>(
         }
     }
 
-    Ok(SseOutcome::Done(accumulated))
+    Ok(SseOutcome::Done { text: accumulated, reasoning_seen: thinking_sent })
+}
+
+/// Разбирает финальный ответ модели в действие протокола — терпимо к обёрткам.
+///
+/// Прямой `serde_json::from_str` по всему накопленному тексту — основной путь, но
+/// модель регулярно отвечает «почти правильно»: оборачивает объект в ```` ``` ````
+/// или дописывает прозу после него (замерено 2026-11-09: у `qwen3.5:9b` 1 из 3
+/// кодовых ответов не парсился прямым способом). Раньше такой ответ целиком уходил
+/// в `TextResponse`, то есть **сырой JSON в чат** и никакого скрипта. Теперь вырезаем
+/// первый сбалансированный `{...}` (с учётом строк и экранирования) и разбираем его.
+///
+/// `None` = протокола в ответе нет вовсе; вызывающий решает, отдавать ли текст как есть.
+fn parse_action(raw: &str) -> Option<VanguardAction> {
+    if let Ok(action) = serde_json::from_str::<VanguardAction>(raw) {
+        return Some(action);
+    }
+
+    // Первый `{` — начало объекта. Байтовый обход корректен: `{`/`}`/`"` однобайтовые,
+    // а срез всегда попадает на их границы, поэтому UTF-8 не рвётся.
+    let start = raw.find('{')?;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (i, &b) in raw.as_bytes().iter().enumerate().skip(start) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_str => escaped = true,
+            b'"' => in_str = !in_str,
+            // Скобки внутри строкового литерала (код скрипта!) глубину не меняют.
+            b'{' if !in_str => depth += 1,
+            b'}' if !in_str => {
+                // depth не может уйти в минус: start указывает на `{`.
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    serde_json::from_str::<VanguardAction>(&raw[start..=end]).ok()
 }
 
 /// Вытаскивает из (возможно ещё неполного) JSON-объекта то, что модель уже успела
@@ -565,14 +695,14 @@ mod tests {
         format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{escaped}\"}}}}]}}\n\n")
     }
 
-    /// Полный thinking упирается в дефолтное окно контекста Ollama и возвращает
-    /// ПУСТОЙ ответ (`finish=length, content=0`): размышления съедают контекст и
-    /// вытесняют content. Стена — `num_ctx`, а не `num_predict` (замерено A/B
-    /// 2026-10-29: без num_ctx 2/3 пустых, с num_ctx=16384 — 3/3). Регрессионный
-    /// тест: убрав эти два поля, мы молча вернём баг «пустого чата» при «максимально
-    /// умно» (см. раздел про гибридные модели в AGENTS.md).
+    /// Полный thinking на болтливой задаче съедает окно контекста и возвращает
+    /// ПУСТОЙ ответ (`finish=length, content=0`). Тест сторожит **границы ответа**:
+    /// `num_predict=8192` — верхняя граница вместе с reasoning (маленькая граница
+    /// обрывала ответ), `num_ctx=16384` — заявка на окно для серверов, которые её
+    /// чтят (Ollama на `/v1` её игнорирует, это задокументировано в `build_request`).
+    /// Пустой ответ сам по себе закрыт повтором без thinking — см. `without_thinking`.
     #[test]
-    fn request_sends_context_headroom_for_thinking() {
+    fn request_sends_context_and_output_limits() {
         let req = build_request(
             "тест".to_string(),
             vec![],
@@ -601,7 +731,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         let out = stream_sse(&mut Cursor::new(input.into_bytes()), &tx, &stop).unwrap();
-        assert!(matches!(out, SseOutcome::Done(_)), "поток должен дойти до конца");
+        assert!(
+            matches!(out, SseOutcome::Done { reasoning_seen: true, .. }),
+            "поток должен дойти до конца, и признак reasoning обязан быть поднят"
+        );
         assert!(matches!(rx.try_recv().unwrap(), AiEvent::Thinking), "первое событие — Thinking");
         match rx.try_recv().unwrap() {
             AiEvent::Delta(preview) => assert_eq!(preview, "OK"),
@@ -610,8 +743,182 @@ mod tests {
         assert!(rx.try_recv().is_err(), "Thinking уходит один раз за стрим");
     }
 
-    /// Флаг поднят до первого read_line — поток возвращается с пустым куском
-    /// и **не** шлёт ни одного Delta: отмена до первого токена честно
+    /// Модель регулярно отвечает «почти правильно»: оборачивает объект в
+    /// ```` ``` ````/` ```json ```` или дописывает прозу после него. Прямой разбор
+    /// на таком ответе падал, и в чат целиком уходил сырой JSON вместо скрипта
+    /// (замерено 2026-11-09: 1 из 3 кодовых ответов `qwen3.5:9b`). `parse_action`
+    /// обязан вытащить первый сбалансированный объект.
+    #[test]
+    fn parse_action_recovers_wrapped_and_padded_json() {
+        let action = r#"{"action_type":"CreateScript","payload":{"language":"python","code":"print(1)","description":"t"}}"#;
+
+        // 1) чистый объект — основной путь
+        assert!(matches!(parse_action(action), Some(VanguardAction::CreateScript { .. })));
+        // 2) в ```-ограждении, с языком и без
+        for fenced in [
+            format!("```json\n{}\n```", action),
+            format!("```\n{}\n```", action),
+        ] {
+            assert!(
+                matches!(parse_action(&fenced), Some(VanguardAction::CreateScript { .. })),
+                "ответ в ограждении должен разбираться: {fenced}"
+            );
+        }
+        // 3) проза до и после объекта
+        let padded = format!("Вот скрипт, органище:\n{}\nНаслаждайся.", action);
+        assert!(matches!(parse_action(&padded), Some(VanguardAction::CreateScript { .. })));
+
+        // 4) фигурные скобки и кавычки ВНУТРИ строкового поля не должны сбить
+        //    подсчёт глубины — иначе вырезался бы огрызок объекта.
+        let tricky = r#"{"action_type":"CreateScript","payload":{"language":"python","code":"d = {\"a\": 1}","description":"d"}}"#;
+        match parse_action(tricky) {
+            Some(VanguardAction::CreateScript { code, .. }) => assert_eq!(code, "d = {\"a\": 1}"),
+            _ => panic!("объект со скобками в строке должен разбираться"),
+        }
+
+        // 5) протокола нет вовсе — честный None, вызывающий отдаст текст как есть
+        assert!(parse_action("просто болтовня без объекта").is_none());
+        assert!(parse_action("{\"action_type\": ").is_none(), "обрывок без закрытия — не действие");
+    }
+
+    /// Повтор после пустого ответа обязан снять thinking, сохранив остальное тело
+    /// (модель, сообщения, лимиты) — иначе повтор бессмыслен.
+    #[test]
+    fn without_thinking_keeps_body_but_clears_effort() {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"num_predict":8192}"#;
+        let out: serde_json::Value = serde_json::from_str(&without_thinking(body)).unwrap();
+        assert_eq!(out["reasoning_effort"], "none");
+        assert_eq!(out["model"], "m", "модель менять нельзя");
+        assert_eq!(out["num_predict"], 8192, "лимиты менять нельзя");
+        assert_eq!(out["messages"][0]["content"], "hi");
+
+        // Уже стоящий режим заменяется, а не соседствует с ним.
+        let with_low = r#"{"model":"m","reasoning_effort":"low"}"#;
+        let out2: serde_json::Value = serde_json::from_str(&without_thinking(with_low)).unwrap();
+        assert_eq!(out2["reasoning_effort"], "none");
+
+        // Мусор не паникует и возвращается как есть.
+        assert_eq!(without_thinking("not json"), "not json");
+    }
+
+    /// Страховка от пустого ответа целиком: фейковый бэкенд отвечает ПЕРВЫМ запросом
+    /// только чанками reasoning (content пуст — как у Ollama с окном 4096), ВТОРЫМ —
+    /// нормальным текстом. `spawn_ai_request` обязан повторить без thinking и довести
+    /// ответ до чата. Тест держит сетевой контур (два реальных HTTP-запроса), поэтому
+    /// проверяет и то, что повтор уходит именно с `reasoning_effort: "none"`.
+    #[test]
+    fn empty_answer_with_reasoning_is_retried_without_thinking() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("слушаем свободный порт");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().expect("подключение клиента");
+                // Читаем заголовки, затем тело по Content-Length.
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                let (head_end, body_len) = loop {
+                    let n = sock.read(&mut buf).expect("чтение запроса");
+                    if n == 0 {
+                        break (raw.len(), 0);
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len {
+                            break (pos, len);
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let body = String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + body_len]).to_string();
+                bodies.push(body);
+
+                let sse = if attempt == 0 {
+                    // content так и не появился: finish=length, content=0
+                    "data: {\"choices\":[{\"delta\":{\"reasoning\":\"долго думаю\"}}]}\n\n\
+                     data: [DONE]\n\n"
+                        .to_string()
+                } else {
+                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"action_type\\\":\\\"TextResponse\\\",\\\"payload\\\":{\\\"text\\\":\\\"готово\\\"}}\"}}]}\n\ndata: [DONE]\n\n";
+                    payload.to_string()
+                };
+                let _ = head; // заголовки не нужны, но читать их обязательно
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                sock.write_all(response.as_bytes()).expect("ответ клиенту");
+            }
+            bodies
+        });
+
+        // Переменная окружения — глобальная для процесса, поэтому возвращаем прежнее
+        // значение сразу после того, как поток отработал: иначе адрес тестового
+        // сервера утёк бы в другие тесты (и в `api/ps` живого демона никто не попал).
+        let old_url = std::env::var("VANGUARD_AI_URL").ok();
+        std::env::set_var(
+            "VANGUARD_AI_URL",
+            format!("http://127.0.0.1:{}/v1/chat/completions", port),
+        );
+        let (tx, rx) = mpsc::channel::<AiEvent>();
+        spawn_ai_request(
+            "тест".to_string(),
+            vec![],
+            DronePersonality { loyalty: 1.0, irritability: 0.1, energy: 1.0 },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Собираем события до Finished — дальше поток молчит.
+        let mut answer = None;
+        let mut retried = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AiEvent::ExecuteAction(VanguardAction::TextResponse { text })) => {
+                    answer = Some(text)
+                }
+                Ok(AiEvent::Token(t)) if t.contains("повторяю без размышлений") => retried = true,
+                Ok(AiEvent::Finished) => break,
+                Ok(AiEvent::Error(e)) => panic!("не ожидалась ошибка: {e}"),
+                Ok(_) => {}
+                Err(e) => panic!("события не пришли: {e}"),
+            }
+        }
+        assert_eq!(answer.as_deref(), Some("готово"), "ответ должен дойти до чата");
+        assert!(retried, "о повторе нужно сказать в чате");
+
+        // Поток закончил (пришёл Finished) — переменную можно вернуть.
+        match old_url {
+            Some(v) => std::env::set_var("VANGUARD_AI_URL", v),
+            None => std::env::remove_var("VANGUARD_AI_URL"),
+        }
+
+        let bodies = server.join().expect("сервер завершился");
+        assert_eq!(bodies.len(), 2, "ровно одна повторная попытка");
+        assert!(
+            !bodies[0].contains(r#""reasoning_effort":"none""#),
+            "первый запрос идёт с настройкой из env (полный thinking)"
+        );
+        assert!(
+            bodies[1].contains(r#""reasoning_effort":"none""#),
+            "повтор обязан снимать thinking"
+        );
+        // Остальное тело повтора должно совпадать: иначе это уже другой запрос.
+        assert!(bodies[1].contains(r#""model":"#), "модель в повторе сохраняется");
+        assert!(bodies[1].contains(r#""messages":"#), "сообщения в повторе сохраняются");
+    }
+
+    /// Флаг поднят до первого read_line — поток возвращается с пустым куском    /// и **не** шлёт ни одного Delta: отмена до первого токена честно
     /// означает «ничего не пришло».
     #[test]
     fn cancel_before_any_chunk_returns_empty() {
@@ -642,7 +949,7 @@ mod tests {
             SseOutcome::Cancelled(acc) => {
                 assert_eq!(acc, partial, "вторая строка прочитана быть не должна")
             }
-            SseOutcome::Done(_) => panic!("ожидалась отмена, а не Done"),
+            SseOutcome::Done { .. } => panic!("ожидалась отмена, а не Done"),
         }
         // Превью уже было показано — Cancelled его не отменяет, а замещает.
         match rx.try_recv().unwrap() {
@@ -663,7 +970,10 @@ mod tests {
 
         let out = stream_sse(&mut Cursor::new(input.into_bytes()), &tx, &stop).unwrap();
         match out {
-            SseOutcome::Done(acc) => assert_eq!(acc, body),
+            SseOutcome::Done { text, reasoning_seen } => {
+                assert_eq!(text, body);
+                assert!(!reasoning_seen, "без reasoning-чанков признак должен остаться false");
+            }
             SseOutcome::Cancelled(_) => panic!("без флага отмены быть не должно"),
         }
     }
