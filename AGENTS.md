@@ -1319,6 +1319,17 @@ with empty content *and* reasoning chunks had arrived, `spawn_ai_request` retrie
 variable the user gets a real answer in 1–4 s instead of a blank chat. `SseOutcome::Done` carries
 `reasoning_seen` precisely so this decision is a measurement, not a guess.
 
+The same retry covers the **truncated** variant of the same failure, added 2026-11-09 after it was
+measured live (`finish=length` with `content=159`, the `{"action_type":…` object never closed): the
+condition there is `reasoning_seen && text.contains("\"action_type\"") && parse_action(text).is_none()`,
+so a fragment of the protocol is re-asked instead of being shown as if it were an answer. The
+condition is deliberately narrow — plain prose that ignores the protocol contains no `"action_type"`
+and is **not** retried (each pointless retry would cost another 1–4 s); `plain_text_without_protocol_is_not_retried`
+is the regression test for that boundary, `truncated_protocol_answer_is_retried_without_thinking`
+for the retry itself. Both run against a fake SSE server (`fake_sse_backend`), so the real network
+contour is exercised, and both are serialised by a `Mutex` because they swap the process-wide
+`VANGUARD_AI_URL`.
+
 ### The 2026-10-29 `num_ctx` conclusion was noise
 
 Measured 2026-10-29 on the real 1313-char prompt, 3 code prompts, `qwen3.5:9b`:

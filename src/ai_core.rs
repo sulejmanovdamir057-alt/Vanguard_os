@@ -495,16 +495,27 @@ pub fn spawn_ai_request(
                     return;
                 }
                 Attempt::Done { text, reasoning_seen } => {
-                    if text.trim().is_empty() {
-                        if reasoning_seen && !retried_without_thinking {
-                            retried_without_thinking = true;
-                            body = without_thinking(&body);
-                            let _ = ui_tx.send(AiEvent::Token(
-                                ">> [CORE] thinking израсходовал окно контекста — повторяю без размышлений (лечится OLLAMA_CONTEXT_LENGTH=16384 в окружении демона)...\n"
-                                    .to_string(),
-                            ));
-                            continue;
-                        }
+                    let empty = text.trim().is_empty();
+                    // Обрыв: модель НАЧАЛА протокол (`"action_type"` есть), но объект
+                    // не закрыт — это тот же перерасход окна, только content успел
+                    // начаться (замерено 2026-11-09: `finish=length`, content=159,
+                    // объект не сбалансирован). Без повтора обрывок уходил в чат как
+                    // «валидный текст». Условие узкое намеренно: обычная проза без
+                    // протокола под него не попадает и лишнего запроса не стоит.
+                    let truncated =
+                        !empty && reasoning_seen && text.contains("\"action_type\"")
+                            && parse_action(&text).is_none();
+                    if (empty || truncated) && reasoning_seen && !retried_without_thinking {
+                        retried_without_thinking = true;
+                        body = without_thinking(&body);
+                        let what = if empty { "пустой ответ" } else { "ответ оборвался" };
+                        let _ = ui_tx.send(AiEvent::Token(format!(
+                            ">> [CORE] {}: thinking израсходовал окно контекста — повторяю без размышлений (лечится OLLAMA_CONTEXT_LENGTH=16384 в окружении демона)...\n",
+                            what
+                        )));
+                        continue;
+                    }
+                    if empty {
                         let _ = ui_tx
                             .send(AiEvent::Error("Бэкенд не вернул ни одного токена".to_string()));
                         return;
@@ -974,21 +985,28 @@ mod tests {
         assert_eq!(without_thinking("not json"), "not json");
     }
 
-    /// Страховка от пустого ответа целиком: фейковый бэкенд отвечает ПЕРВЫМ запросом
-    /// только чанками reasoning (content пуст — как у Ollama с окном 4096), ВТОРЫМ —
-    /// нормальным текстом. `spawn_ai_request` обязан повторить без thinking и довести
-    /// ответ до чата. Тест держит сетевой контур (два реальных HTTP-запроса), поэтому
-    /// проверяет и то, что повтор уходит именно с `reasoning_effort: "none"`.
-    #[test]
-    fn empty_answer_with_reasoning_is_retried_without_thinking() {
+    /// Один SSE-чанк в формате Ollama: `data: {...}` + пустая строка.
+    fn sse_chunk(delta: serde_json::Value) -> String {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices": [{"delta": delta}]})
+        )
+    }
+
+    const SSE_DONE: &str = "data: [DONE]\n\n";
+
+    /// Фейковый SSE-бэкенд: на каждый запрос отдаёт заранее заданный поток и
+    /// возвращает тело каждого запроса. Так тест держит **настоящий** сетевой контур
+    /// (`spawn_ai_request` → POST → разбор потока) и видит, с каким телом ушёл повтор.
+    fn fake_sse_backend(answers: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("слушаем свободный порт");
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let mut bodies = Vec::new();
-            for attempt in 0..2 {
+            for sse in answers {
                 let (mut sock, _) = listener.accept().expect("подключение клиента");
                 // Читаем заголовки, затем тело по Content-Length.
                 let mut raw = Vec::new();
@@ -1011,20 +1029,10 @@ mod tests {
                         }
                     }
                 };
-                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
-                let body = String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + body_len]).to_string();
-                bodies.push(body);
+                bodies.push(
+                    String::from_utf8_lossy(&raw[head_end + 4..head_end + 4 + body_len]).to_string(),
+                );
 
-                let sse = if attempt == 0 {
-                    // content так и не появился: finish=length, content=0
-                    "data: {\"choices\":[{\"delta\":{\"reasoning\":\"долго думаю\"}}]}\n\n\
-                     data: [DONE]\n\n"
-                        .to_string()
-                } else {
-                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"action_type\\\":\\\"TextResponse\\\",\\\"payload\\\":{\\\"text\\\":\\\"готово\\\"}}\"}}]}\n\ndata: [DONE]\n\n";
-                    payload.to_string()
-                };
-                let _ = head; // заголовки не нужны, но читать их обязательно
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     sse.len(),
@@ -1034,10 +1042,19 @@ mod tests {
             }
             bodies
         });
+        (port, handle)
+    }
 
-        // Переменная окружения — глобальная для процесса, поэтому возвращаем прежнее
-        // значение сразу после того, как поток отработал: иначе адрес тестового
-        // сервера утёк бы в другие тесты (и в `api/ps` живого демона никто не попал).
+    /// Переменная `VANGUARD_AI_URL` — глобальная для процесса, поэтому тесты, которые
+    /// её подменяют, идут строго по очереди: параллельный прогон иначе увёл бы запрос
+    /// одного теста на сервер другого.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Гоняет настоящий [`spawn_ai_request`] против фейкового бэкенда и собирает
+    /// события до `Finished`. Возвращает текст ответа и все служебные токены чата.
+    fn run_request_against(port: u16) -> (Option<String>, Vec<String>) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let old_url = std::env::var("VANGUARD_AI_URL").ok();
         std::env::set_var(
             "VANGUARD_AI_URL",
@@ -1052,29 +1069,47 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
 
-        // Собираем события до Finished — дальше поток молчит.
         let mut answer = None;
-        let mut retried = false;
+        let mut tokens = Vec::new();
         loop {
             match rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(AiEvent::ExecuteAction(VanguardAction::TextResponse { text })) => {
                     answer = Some(text)
                 }
-                Ok(AiEvent::Token(t)) if t.contains("повторяю без размышлений") => retried = true,
+                Ok(AiEvent::Token(t)) => tokens.push(t),
                 Ok(AiEvent::Finished) => break,
                 Ok(AiEvent::Error(e)) => panic!("не ожидалась ошибка: {e}"),
                 Ok(_) => {}
                 Err(e) => panic!("события не пришли: {e}"),
             }
         }
-        assert_eq!(answer.as_deref(), Some("готово"), "ответ должен дойти до чата");
-        assert!(retried, "о повторе нужно сказать в чате");
 
-        // Поток закончил (пришёл Finished) — переменную можно вернуть.
+        // Поток закончил (пришёл Finished) — переменную возвращаем на место.
         match old_url {
             Some(v) => std::env::set_var("VANGUARD_AI_URL", v),
             None => std::env::remove_var("VANGUARD_AI_URL"),
         }
+        (answer, tokens)
+    }
+
+    /// Страховка от пустого ответа целиком: фейковый бэкенд отвечает ПЕРВЫМ запросом
+    /// только чанками reasoning (content пуст — как у Ollama с окном 4096), ВТОРЫМ —
+    /// нормальным текстом. `spawn_ai_request` обязан повторить без thinking и довести
+    /// ответ до чата.
+    #[test]
+    fn empty_answer_with_reasoning_is_retried_without_thinking() {
+        let answer = sse_chunk(serde_json::json!({"reasoning": "долго думаю"})) + SSE_DONE;
+        let fixed = sse_chunk(serde_json::json!({
+            "content": r#"{"action_type":"TextResponse","payload":{"text":"готово"}}"#
+        })) + SSE_DONE;
+        let (port, server) = fake_sse_backend(vec![answer, fixed]);
+
+        let (answer, tokens) = run_request_against(port);
+        assert_eq!(answer.as_deref(), Some("готово"), "ответ должен дойти до чата");
+        assert!(
+            tokens.iter().any(|t| t.contains("повторяю без размышлений")),
+            "о повторе нужно сказать в чате"
+        );
 
         let bodies = server.join().expect("сервер завершился");
         assert_eq!(bodies.len(), 2, "ровно одна повторная попытка");
@@ -1089,6 +1124,53 @@ mod tests {
         // Остальное тело повтора должно совпадать: иначе это уже другой запрос.
         assert!(bodies[1].contains(r#""model":"#), "модель в повторе сохраняется");
         assert!(bodies[1].contains(r#""messages":"#), "сообщения в повторе сохраняются");
+    }
+
+    /// Второй вид того же перерасхода окна: content успел начаться, но объект
+    /// протокола не закрыт (`finish=length`). Раньше обрывок JSON уходил в чат как
+    /// обычный текст; теперь это тоже повод повторить без thinking.
+    #[test]
+    fn truncated_protocol_answer_is_retried_without_thinking() {
+        let cut = sse_chunk(serde_json::json!({"reasoning": "думаю"}))
+            + &sse_chunk(serde_json::json!({
+                "content": r#"{"action_type":"CreateScript","payload":{"language":"python","code":"print(1)"#
+            }))
+            + SSE_DONE;
+        let fixed = sse_chunk(serde_json::json!({
+            "content": r#"{"action_type":"TextResponse","payload":{"text":"целый ответ"}}"#
+        })) + SSE_DONE;
+        let (port, server) = fake_sse_backend(vec![cut, fixed]);
+
+        let (answer, tokens) = run_request_against(port);
+        assert_eq!(
+            answer.as_deref(),
+            Some("целый ответ"),
+            "обрезанный ответ не должен уходить в чат"
+        );
+        assert!(
+            tokens.iter().any(|t| t.contains("оборвался")),
+            "причина повтора называется честно"
+        );
+        assert_eq!(server.join().expect("сервер завершился").len(), 2);
+    }
+
+    /// Обычная проза без протокола под повтор НЕ попадает: иначе каждый ответ «не по
+    /// формату» стоил бы второго запроса на 1-4 с. Проверяем ровно одну попытку.
+    #[test]
+    fn plain_text_without_protocol_is_not_retried() {
+        let prose = sse_chunk(serde_json::json!({"reasoning": "думаю"}))
+            + &sse_chunk(serde_json::json!({"content": "просто болтовня без объекта"}))
+            + SSE_DONE;
+        let (port, server) = fake_sse_backend(vec![prose]);
+
+        let (answer, tokens) = run_request_against(port);
+        // Протокола нет — текст уходит в чат как есть (fallback TextResponse).
+        assert_eq!(answer.as_deref(), Some("просто болтовня без объекта"));
+        assert!(
+            !tokens.iter().any(|t| t.contains("повторяю без размышлений")),
+            "проза не повод для второго запроса"
+        );
+        assert_eq!(server.join().expect("сервер завершился").len(), 1);
     }
 
     /// Разбор адреса и признак «свой» — основа автостарта демона. Ошибиться здесь
