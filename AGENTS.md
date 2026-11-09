@@ -1309,9 +1309,13 @@ both fields. Ollama clamps `num_ctx` to the model's maximum, so a larger value i
 | 9b `medium` | 26.7 s | 1/3 | 1/3 | 1/3 |
 | `qwen2.5-coder:7b` (no effort) | 2.9 s | 3/3 | 3/3 | 3/3 |
 
-- **`low`/`medium` are broken on this endpoint** (0–1/3 non-empty) — do not "split the difference"
-  with them; they burn the budget in `reasoning` exactly like full does, but without `num_ctx` they
-  return *nothing*.
+- **`low`/`medium` are broken on this endpoint** (1–2 of 3 non-empty) — do not "split the difference"
+  with them. Originally blamed on the missing `num_ctx`, but **re-measured 2026-11-09 with
+  `num_ctx=16384` shipped**: `low` 27.1 s / **1/3 non-empty**, `medium` 30.7 s / 2/3, both failing
+  as `finish=length, content=0` after ~37 s. They are *slower* than full thinking (18.2 s) and less
+  reliable — a strictly worse setting on this endpoint, not a middle ground. Latest 4-way numbers
+  with the shipped headroom: full 18.2 s (3/3 non-empty, 2/3 valid), `none` 3.3 s (3/3, 2/3),
+  coder:7b 3.6 s (3/3, **3/3**), `low` 1/3, `medium` 2/3.
 - **`qwen2.5-coder:7b` is the measured code-winner** (3/3 everything, fastest, 2.9 s) — but it is
   **not** a candidate for the default model. Benchmarked on chat/persona (3 Russian prompts through
   the real system prompt, 2026-10-29): it held the `TextResponse` protocol 3/3 yet produced
