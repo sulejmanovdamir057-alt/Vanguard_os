@@ -135,18 +135,12 @@ fn backend_endpoint(url: &str) -> Option<(String, u16)> {
 }
 
 /// Ткнуться в адрес с коротким таймаутом. `true` = кто-то слушает.
+///
+/// Тонкая обёртка над общим [`crate::core::ollama::listening`]: модуль `ollama`
+/// отвечает за путь к exe и спаун, поэтому и проба живёт там же — иначе окно
+/// «Настройки» и автостарт проверяли бы разные вещи.
 fn probe_addr(host: &str, port: u16, timeout: Duration) -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let addrs = match (host, port).to_socket_addrs() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    for addr in addrs {
-        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-            return true;
-        }
-    }
-    false
+    crate::core::ollama::listening(host, port, timeout)
 }
 
 /// Отвечает ли бэкенд прямо сейчас (короткая TCP-проба, без DNS-ожиданий для имени).
@@ -155,31 +149,6 @@ fn backend_alive(url: &str) -> bool {
         Some((host, port)) => probe_addr(&host, port, Duration::from_millis(300)),
         None => false,
     }
-}
-
-/// Путь к `ollama.exe`. Порядок: явный override, затем стандартные места установки.
-///
-/// Override нужен и для тестов, и для нестандартной установки: гадать по диску
-/// дороже, чем один раз прочитать переменную.
-fn ollama_exe() -> Option<std::path::PathBuf> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("VANGUARD_OLLAMA_EXE") {
-        candidates.push(std::path::PathBuf::from(p));
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(
-            std::path::PathBuf::from(local)
-                .join("Programs")
-                .join("Ollama")
-                .join("ollama.exe"),
-        );
-    }
-    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Ok(pf) = std::env::var(var) {
-            candidates.push(std::path::PathBuf::from(pf).join("Ollama").join("ollama.exe"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Поднимает локальный демон бэкенда, если он не слушает: ровно то, что раньше
@@ -211,23 +180,7 @@ fn ensure_local_backend(url: &str) -> bool {
         *last = Some(std::time::Instant::now());
     }
 
-    let exe = match ollama_exe() {
-        Some(p) => p,
-        None => return false,
-    };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("serve");
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // create_no_window: демон служебный, отдельная консоль рядом с GUI — только шум.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    if cmd.spawn().is_err() {
+    if crate::core::ollama::spawn_serve().is_err() {
         return false;
     }
 

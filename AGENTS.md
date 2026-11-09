@@ -105,8 +105,11 @@ only the *file layout* changed, and `vanguard_core.exe` still exists for `vg cor
     `$ok = Invoke-Cargo ...` — progress lines must be `Write-Host`.
 - `cargo check` — the only fast verification. There is no lint/fmt/typecheck config, no CI, no
   codegen. `cargo test --lib` runs the **lib's unit tests** — the formula engine's 16 tests
-  (`src/core/formula.rs`), the file explorer's, the local NN's 9 tests (`src/core/nn.rs`) and the
-  rest, **45 passed / 1 ignored** total; the ignored one is the slow network probe.
+  (`src/core/formula.rs`), the file explorer's, the local NN's 9 tests (`src/core/nn.rs`), the AI
+  stream's 13 (`src/ai_core.rs`, two of them real HTTP against a fake SSE server) and the rest,
+  **55 passed / 3 ignored** total (2026-11-09). All three ignored ones are live probes: the slow
+  Ollama network probe, `live_ollama_autostart` (starts the real daemon) and `live_chat_round_trip`
+  (a real 20–40 s answer through the model).
   - **On Windows, `cargo check 2>&1` from PowerShell exits with code 1 even on success**: `2>&1`
     merges cargo's (empty) stderr into the PowerShell error stream, and PS 5.1's
     `NativeCommandError` then sets `$LASTEXITCODE = 1`. The tell is the line
@@ -358,6 +361,13 @@ Layout follows the process split — engine in the lib, GUI in the shell binary:
   (UAC)/`aumid`/`clsid`/`shell`. Зовётся ядром для `Request::ShellExec`; вызывающий держит
   `bg_tasks`, потому что на `runas` ответ ждёт пользователя в UAC-диалоге. Три палки —
   в разделе «C#-приложения и C#-мост запуска» ниже.
+- `src/core/ollama.rs` — единственный источник правды о локальном демоне Ollama:
+  `exe_path()` (override `VANGUARD_OLLAMA_EXE` → `%LOCALAPPDATA%\Programs\Ollama` →
+  `ProgramFiles`/`(x86)` → PATH), `listening(host, port, timeout)` (перебор резолвнутых адресов —
+  демон слушает только IPv4, а `localhost` отдаёт сначала IPv6) и `spawn_serve()` (null stdio +
+  `CREATE_NO_WINDOW`). Им пользуются оба потребителя: `ai_core::ensure_local_backend` (автостарт)
+  и `src/settings.rs` (галочка в окне «Настройки»). Копий было две, и они уже разошлись
+  списками кандидатов — не разводить снова.
 - `src/core/telemetry.rs` — background thread sampling CPU/RAM/disk into
   `Arc<Mutex<SystemMetrics>>` every 500 ms; the UI reads that guard, never calls sysinfo
   directly. Each process spawns its own daemon — the core's is for `/hardware`, the shell's
@@ -1434,14 +1444,14 @@ during a readability cleanup; `messages` is now the single copy of the dialogue.
 
 Runtime requirement: the Ollama daemon must be reachable, but the app no longer needs a human to
 start it. `ai_core::ensure_local_backend` (added 2026-11-09) runs on the `Attempt::Net` branch —
-i.e. only when the request could not even connect — and, **only for a loopback address**, finds
-`ollama.exe` (`VANGUARD_OLLAMA_EXE` override → `%LOCALAPPDATA%\Programs\Ollama` → `ProgramFiles`
-→ `ProgramFiles(x86)`) and spawns `ollama serve` with null stdio + `CREATE_NO_WINDOW`, then polls
-the port for up to 15 s and retries the request once. Measured live 2026-11-09 with the daemon
-killed: `было_запущено=false, теперь_отвечает=true` in 0.98 s (`cargo test --lib
-live_ollama_autostart -- --ignored`). Two details worth keeping: the spawn is throttled to one
-attempt per minute per process (a broken install would otherwise fork a process per request), and
-a non-loopback `VANGUARD_AI_URL` is never auto-started — a remote server is not ours to launch.
+i.e. only when the request could not even connect — and, **only for a loopback address**, calls
+`core::ollama::spawn_serve()` (which searches `VANGUARD_OLLAMA_EXE`, then the usual
+`Programs\Ollama` folder under `%LOCALAPPDATA%`, `ProgramFiles`, `ProgramFiles(x86)`, then PATH;
+see the module map), polls the port for up to 15 s and retries the request once. Measured live 2026-11-09 with the daemon killed:
+`было_запущено=false, теперь_отвечает=true` in 0.98 s (`cargo test --lib live_ollama_autostart --
+--ignored`). Two details worth keeping: the spawn is throttled to one attempt per minute per
+process (a broken install would otherwise fork a process per request), and a non-loopback
+`VANGUARD_AI_URL` is never auto-started — a remote server is not ours to launch.
 Consequence: the chat works straight after a reboot; the previous "Сетевой сбой шины ИИ (ureq
 error)" only appears if the binary is missing and the local NN fallback also has nothing to say.
 On this box the shim starts `ollama app.exe` (the tray), which then owns `ollama.exe serve` — that
