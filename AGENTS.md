@@ -1414,10 +1414,20 @@ during a readability cleanup; `messages` is now the single copy of the dialogue.
   show the model a prompt it never got to answer.
 - `/reset` and `Ctrl+L` go through `clear_memory`, which now clears `messages` too.
 
-Runtime requirement: the Ollama daemon must actually be running. It is installed at
-`%LOCALAPPDATA%\Programs\Ollama\ollama.exe` but does **not** autostart on this box — if nothing
-is listening on 11434 the app reports "Сетевой сбой шины ИИ (ureq error)". Start it with
-`ollama serve` (or the desktop app) before `cargo run`.
+Runtime requirement: the Ollama daemon must be reachable, but the app no longer needs a human to
+start it. `ai_core::ensure_local_backend` (added 2026-11-09) runs on the `Attempt::Net` branch —
+i.e. only when the request could not even connect — and, **only for a loopback address**, finds
+`ollama.exe` (`VANGUARD_OLLAMA_EXE` override → `%LOCALAPPDATA%\Programs\Ollama` → `ProgramFiles`
+→ `ProgramFiles(x86)`) and spawns `ollama serve` with null stdio + `CREATE_NO_WINDOW`, then polls
+the port for up to 15 s and retries the request once. Measured live 2026-11-09 with the daemon
+killed: `было_запущено=false, теперь_отвечает=true` in 0.98 s (`cargo test --lib
+live_ollama_autostart -- --ignored`). Two details worth keeping: the spawn is throttled to one
+attempt per minute per process (a broken install would otherwise fork a process per request), and
+a non-loopback `VANGUARD_AI_URL` is never auto-started — a remote server is not ours to launch.
+Consequence: the chat works straight after a reboot; the previous "Сетевой сбой шины ИИ (ureq
+error)" only appears if the binary is missing and the local NN fallback also has nothing to say.
+On this box the shim starts `ollama app.exe` (the tray), which then owns `ollama.exe serve` — that
+tray window is expected, not a leak.
 
 Protocol: `generate_system_prompt` must keep listing **all three** `action_type` values (the
 `4. Системная команда` example plus the "no other values" sentence) — verified on the real

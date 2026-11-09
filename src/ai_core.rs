@@ -95,6 +95,153 @@ pub fn configured_model() -> String {
         .unwrap_or_else(|_| "qwen3.5:9b".to_string())
 }
 
+/// Хост и порт из URL бэкенда — для TCP-пробы и автостарта демона.
+///
+/// Свой разбор вместо `url`-crate: зависимость ради двух полей не нужна, а URL
+/// здесь всегда наш собственный (`http://host:port/v1/chat/completions`).
+/// `None` — строка не похожа на http(s)-адрес.
+fn url_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    // user:pass@host — логин в авторитете, но нас интересует только хвост.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 в скобках: [::1]:11434
+        let (host, tail) = stripped.split_once(']')?;
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(80);
+        return Some((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
+        None => Some((authority.to_string(), 80)),
+    }
+}
+
+/// Локальный ли адрес. Автостарт имеет смысл только для своей машины: чужой
+/// сервер мы запустить не в состоянии, а дёргать его сокетом незачем.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") || host == "::1"
+}
+
+/// Адрес локального бэкенда или `None`, если он чужой/непонятный.
+fn backend_endpoint(url: &str) -> Option<(String, u16)> {
+    match url_host_port(url) {
+        Some((host, port)) if is_loopback(&host) => Some((host, port)),
+        _ => None,
+    }
+}
+
+/// Ткнуться в адрес с коротким таймаутом. `true` = кто-то слушает.
+fn probe_addr(host: &str, port: u16, timeout: Duration) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addrs = match (host, port).to_socket_addrs() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Отвечает ли бэкенд прямо сейчас (короткая TCP-проба, без DNS-ожиданий для имени).
+fn backend_alive(url: &str) -> bool {
+    match url_host_port(url) {
+        Some((host, port)) => probe_addr(&host, port, Duration::from_millis(300)),
+        None => false,
+    }
+}
+
+/// Путь к `ollama.exe`. Порядок: явный override, затем стандартные места установки.
+///
+/// Override нужен и для тестов, и для нестандартной установки: гадать по диску
+/// дороже, чем один раз прочитать переменную.
+fn ollama_exe() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("VANGUARD_OLLAMA_EXE") {
+        candidates.push(std::path::PathBuf::from(p));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("Programs")
+                .join("Ollama")
+                .join("ollama.exe"),
+        );
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(var) {
+            candidates.push(std::path::PathBuf::from(pf).join("Ollama").join("ollama.exe"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Поднимает локальный демон бэкенда, если он не слушает: ровно то, что раньше
+/// приходилось делать руками (`ollama serve`).
+///
+/// `true` = адрес отвечает (подняли сейчас или он уже работал). `false` = это не
+/// loopback, `ollama.exe` не найден, демон не поднялся за отведённое время, или
+/// предыдущая попытка была меньше минуты назад (иначе каждый неудачный запрос
+/// порождал бы новый процесс).
+fn ensure_local_backend(url: &str) -> bool {
+    let (host, port) = match backend_endpoint(url) {
+        Some(hp) => hp,
+        None => return false,
+    };
+    // Уже слушает — поднимать нечего.
+    if probe_addr(&host, port, Duration::from_millis(300)) {
+        return true;
+    }
+
+    // Троттлинг: одна попытка подъёма в минуту на процесс.
+    static LAST_LAUNCH: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    if let Ok(mut last) = LAST_LAUNCH.lock() {
+        if let Some(at) = *last {
+            if at.elapsed() < Duration::from_secs(60) {
+                return false;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+
+    let exe = match ollama_exe() {
+        Some(p) => p,
+        None => return false,
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("serve");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // create_no_window: демон служебный, отдельная консоль рядом с GUI — только шум.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if cmd.spawn().is_err() {
+        return false;
+    }
+
+    // Замерено на этой машине: слушатель готов примерно через 0.5 с, но на чужой
+    // установке загрузка может быть дольше — ждём до 15 с, чтобы не сдаваться раньше.
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(250));
+        if probe_addr(&host, port, Duration::from_millis(300)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Готовый запрос к бэкенду: куда, под каким ключом и с каким телом.
 ///
 /// Модель в поле живёт только ради строки лога `CORE LNK` — в тело она уже попала.
@@ -276,6 +423,9 @@ pub fn spawn_ai_request(
         // права на это рассчитывать: пользователь мог её не ставить.
         let mut body = json_body;
         let mut retried_without_thinking = false;
+        // Демон пробуем поднять не больше одного раза за запрос: иначе битый
+        // `ollama.exe` породил бы по процессу на каждую попытку.
+        let mut daemon_relaunched = false;
 
         loop {
             match attempt_request(&agent, &url, &api_key, &body, &ui_tx, &cancel) {
@@ -292,9 +442,32 @@ pub fn spawn_ai_request(
                     let _ = ui_tx.send(AiEvent::Error(hint));
                     return;
                 }
-                // Бэкенд недоступен (демон не запущен / сеть мертва) — пробуем
-                // локальную нейросеть, иначе чат вообще молчит.
+                // Бэкенд недоступен. Если это локальная Ollama — поднимаем её сами,
+                // ровно как оболочка поднимает ядро: иначе после перезагрузки машины
+                // чат «мертв» до тех пор, пока человек не вспомнит про `ollama serve`.
+                // Только для loopback-адреса: чужой сервер мы запускать не можем.
+                //
+                // Строку в чат шлём ДО ожидания: подъём занимает до 15 с, и молчащий
+                // экран в это время читается как зависание (та же ловушка, что у
+                // индикатора Thinking).
                 Attempt::Net(err) => {
+                    if !daemon_relaunched
+                        && backend_endpoint(&url).is_some()
+                        && !backend_alive(&url)
+                    {
+                        let _ = ui_tx.send(AiEvent::Token(
+                            ">> [CORE] бэкенд не отвечал — поднимаю локальную Ollama...\n"
+                                .to_string(),
+                        ));
+                        if ensure_local_backend(&url) {
+                            daemon_relaunched = true;
+                            // Ждать загрузки модели не нужно: слушатель уже принимает
+                            // соединения, а сама загрузка укладывается в таймаут агента.
+                            continue;
+                        }
+                    }
+                    // Демона нет и поднять не удалось — отвечает локальная нейросеть,
+                    // иначе чат вообще молчит.
                     if nn_offline_fallback(&nn_prompt, &ui_tx, &cancel) {
                         break;
                     }
@@ -916,6 +1089,71 @@ mod tests {
         // Остальное тело повтора должно совпадать: иначе это уже другой запрос.
         assert!(bodies[1].contains(r#""model":"#), "модель в повторе сохраняется");
         assert!(bodies[1].contains(r#""messages":"#), "сообщения в повторе сохраняются");
+    }
+
+    /// Разбор адреса и признак «свой» — основа автостарта демона. Ошибиться здесь
+    /// дорого: «не свой» адрес означал бы попытку запустить ollama ради чужого сервера,
+    /// а «свой» при опечатке — тихую попытку поднять демон, которому некуда стучаться.
+    #[test]
+    fn backend_address_parsing_marks_loopback_only() {
+        assert_eq!(
+            url_host_port("http://localhost:11434/v1/chat/completions"),
+            Some(("localhost".to_string(), 11434))
+        );
+        assert_eq!(
+            url_host_port("http://127.0.0.1:8080/v1/chat/completions"),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+        // IPv6 в скобках: скобки отбрасываются, порт остаётся.
+        assert_eq!(
+            url_host_port("http://[::1]:11434/v1/chat/completions"),
+            Some(("::1".to_string(), 11434))
+        );
+        // Логин в авторитете не должен попасть в хост.
+        assert_eq!(
+            url_host_port("http://user:pass@localhost:11434/v1"),
+            Some(("localhost".to_string(), 11434))
+        );
+        // Без порта — 80, иначе проба стучалась бы в никуда.
+        assert_eq!(
+            url_host_port("https://api.example.com/v1/chat"),
+            Some(("api.example.com".to_string(), 80))
+        );
+        assert!(url_host_port("").is_none());
+
+        assert!(is_loopback("localhost"));
+        assert!(is_loopback("LOCALHOST"));
+        assert!(is_loopback("127.0.0.1"));
+        assert!(is_loopback("127.1.2.3"));
+        assert!(is_loopback("::1"));
+        // Чужой сервер: поднимать нечего, фолбэк должен идти сразу в нейросеть.
+        assert!(!is_loopback("api.example.com"));
+        assert!(!is_loopback("10.0.0.5"));
+        assert!(!is_loopback(""));
+    }
+
+    /// Живой тест автостарта: поднимает настоящий `ollama serve`, поэтому выключен
+    /// по умолчанию. Честно проверяет оба пути — «уже слушает» и «поднять самому»
+    /// (для второго демон нужно предварительно остановить).
+    /// `cargo test --lib live_ollama_autostart -- --ignored --nocapture`
+    ///
+    /// Осторожно с автоматизацией: поднятый демон **переживает** процесс теста (так и
+    /// задумано) и наследует дескрипторы родителя, поэтому оболочка, ждущая закрытия
+    /// дерева процессов, может «зависнуть» уже после `test result: ok`. Это не сбой
+    /// теста — вердикт печатается до этого; проверяй результат по выводу, а не по
+    /// коду возврата обёртки.
+    #[test]
+    #[ignore = "живой тест: стартует настоящий ollama serve"]
+    fn live_ollama_autostart() {
+        let url = "http://127.0.0.1:11434/v1/chat/completions";
+        let (host, port) = url_host_port(url).expect("адрес разбирается");
+        let was_up = probe_addr(&host, port, Duration::from_millis(300));
+        assert!(ensure_local_backend(url), "демон должен быть поднят");
+        assert!(
+            probe_addr(&host, port, Duration::from_millis(500)),
+            "порт обязан отвечать после автостарта"
+        );
+        println!("autostart: было_запущено={was_up}, теперь_отвечает=true");
     }
 
     /// Флаг поднят до первого read_line — поток возвращается с пустым куском    /// и **не** шлёт ни одного Delta: отмена до первого токена честно
