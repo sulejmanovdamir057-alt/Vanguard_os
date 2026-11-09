@@ -242,6 +242,17 @@ The wiring spans several places and is easy to half-break:
   the very same `truncate(marker)` they already use. That is why no extra state field exists and
   why a repeat `Thinking` is a no-op (`marker.is_some()`). Thinking-off configs emit no reasoning
   chunks, so `none` never shows the line.
+- **The indicator counts seconds** (`AiEvent::ThinkingTick(u64)`, added 2026-11-09): the static
+  line read as a hang for the whole 20–40 s of full thinking, which is the one complaint a fixed
+  string cannot answer. `stream_sse` now sends a tick **at most once per second, only while
+  `accumulated` is empty** (so it stops on its own the moment content starts, and the first `Delta`
+  erases it through the same `truncate(marker)`). The handler rewrites the region in place and
+  picks the wording from what is already there — `>> [CORE] Модуль думает... N с` when `Thinking`
+  opened it, `>> [CORE] Жду ответа от модели... N с` when the tick had to open it itself (a
+  non-thinking model, or the cold 6 s VRAM load before the first token). Measured live 2026-11-09
+  on `qwen3.5:9b`: `script(python) за 7.4 с, thinking=true, тиков=4`, and `live_chat_round_trip`
+  asserts the ticks are strictly increasing — a counter that repeats or goes backwards is worse
+  than no counter.
 - **`AiEvent::Token` is marker-aware** (2026-11-09): it used to be a plain `push_str`, so a token
   arriving *while* a stream was in flight was silently erased by the next `Delta`'s
   `truncate(marker)`. That mattered as soon as the core started explaining itself mid-stream

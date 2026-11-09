@@ -30,6 +30,11 @@ pub enum AiEvent {
     /// UI открывает им регион превью (ставит `ai_stream_marker`), так что первый `Delta`
     /// сотрёт индикатор той же механикой, что и любое превью. Шлётся **один раз** за стрим.
     Thinking,
+    /// Тик индикатора: сколько секунд модель уже думает (`Thinking` открыл регион,
+    /// этот тик его переписывает). Статичная строка на 20–40 с неотличима от
+    /// зависания — счётчик показывает, что процесс жив. Не чаще раза в секунду и
+    /// только пока content пуст, поэтому первый `Delta` его всё равно смывает.
+    ThinkingTick(u64),
     ExecuteAction(VanguardAction), // Конечная команда (запуск кода, скрипта, команды)
     /// Результат тяжёлого действия, выполненного в ЯДРЕ по IPC (компиляция
     /// rustc, сохранение скрипта): идёт в чат и в историю диалога — как
@@ -639,7 +644,10 @@ fn stream_sse<R: BufRead>(
     let mut line = String::new();
     // Индикатор «модуль думает» — один раз за стрим: reasoning-чанков приходят
     // сотни, слать событие на каждый бессмысленно (UI всё равно отсекает повторы).
+    // Тик со счётчиком секунд идёт не чаще раза в секунду и только пока content пуст.
     let mut thinking_sent = false;
+    let started = std::time::Instant::now();
+    let mut last_tick = 0u64;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -674,6 +682,15 @@ fn stream_sse<R: BufRead>(
         {
             thinking_sent = true;
             let _ = ui_tx.send(AiEvent::Thinking);
+        }
+        // Счётчик «думает уже N с». Ограничен секундой: чаще незачем (каждый тик —
+        // это перерисовка региона), реже — индикатор снова кажется мёртвым.
+        if accumulated.is_empty() {
+            let secs = started.elapsed().as_secs();
+            if secs > last_tick {
+                last_tick = secs;
+                let _ = ui_tx.send(AiEvent::ThinkingTick(secs));
+            }
         }
         if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
             if piece.is_empty() {
@@ -1217,11 +1234,13 @@ mod tests {
 
         let mut action = None;
         let mut thinking = false;
+        let mut ticks = Vec::new();
         let mut tokens = Vec::new();
         loop {
             match rx.recv_timeout(Duration::from_secs(180)) {
                 Ok(AiEvent::ExecuteAction(a)) => action = Some(a),
                 Ok(AiEvent::Thinking) => thinking = true,
+                Ok(AiEvent::ThinkingTick(s)) => ticks.push(s),
                 Ok(AiEvent::Token(t)) => tokens.push(t),
                 Ok(AiEvent::Finished) => break,
                 Ok(AiEvent::Error(e)) => panic!("живой запрос упал: {e}"),
@@ -1245,11 +1264,22 @@ mod tests {
         if let Some(VanguardAction::TextResponse { text }) = &action {
             assert!(!text.trim().is_empty(), "пустой текстовый ответ");
         }
+        // Если модель действительно думала, индикатор обязан тикать счётчиком:
+        // иначе «Модуль думает...» снова превращается в мёртвую строку.
+        if thinking {
+            assert!(!ticks.is_empty(), "thinking был, а тиков индикатора нет");
+            assert!(
+                ticks.windows(2).all(|w| w[1] > w[0]),
+                "тики обязаны идти по возрастанию: {:?}",
+                ticks
+            );
+        }
         println!(
-            "round trip: {} за {:.1} с, thinking={}, токенов={}",
+            "round trip: {} за {:.1} с, thinking={}, тиков={}, токенов={}",
             summary,
             elapsed.as_secs_f64(),
             thinking,
+            ticks.len(),
             tokens.len()
         );
     }
